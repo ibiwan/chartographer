@@ -297,9 +297,12 @@ function fileRow(entry) {
 const rowName = (e) => e.target.closest("li[data-name]")?.dataset.name;
 const entryFor = (name) => files.find((f) => f.name === name);
 
+// Clicking a file inspects it; clicking empty space deselects everything
+// (no file, no tab). Open tabs stay open.
 fileList.addEventListener("click", (e) => {
   const name = rowName(e);
   if (name) inspect(name);
+  else inspect(null);
 });
 
 fileList.addEventListener("dblclick", (e) => {
@@ -679,14 +682,21 @@ async function write(name, text) {
   }
 }
 
-// Cmd+S on macOS, Ctrl+S on Windows and Linux.
+// Shortcuts use Cmd on macOS and Ctrl on Windows and Linux.
+//   Mod+S        save
+//   Mod+Shift+T  close the current tab
 const IS_MAC = /Mac/.test(navigator.platform || navigator.userAgent);
 
 document.addEventListener("keydown", (e) => {
   const mod = IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
-  if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {
+  if (!mod || e.altKey) return;
+  const key = e.key.toLowerCase();
+  if (!e.shiftKey && key === "s") {
     e.preventDefault();
     save();
+  } else if (e.shiftKey && key === "t") {
+    e.preventDefault();
+    if (active) closeTab(active);
   }
 });
 

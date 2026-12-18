@@ -237,9 +237,11 @@ button:disabled { opacity: 0.45; cursor: default; }
   min-height: 0;
   padding: 16px;
 }
-.formula { display: flex; justify-content: center; padding-top: 24px; }
+/* Centered when it fits; a wider formula starts at the left edge and scrolls,
+   rather than overflowing out of reach on the left. */
+.formula { display: block; padding-top: 24px; }
 .formula[hidden] { display: none; }
-.formula img { display: block; max-width: none; transition: opacity 120ms; }
+.formula img { display: block; margin: 0 auto; max-width: none; transition: opacity 120ms; }
 .preview.stale .formula img { opacity: 0.45; }
 
 .document {
