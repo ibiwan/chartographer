@@ -5,7 +5,7 @@ mod render_queue;
 use std::sync::{Arc, Mutex};
 
 use chartographer_corpus::git::Change;
-use chartographer_corpus::{Corpus, Entry, Kind, MARKER, Peek};
+use chartographer_corpus::{Corpus, Entry, Import, Kind, MARKER, Peek};
 use chartographer_render::Renderer;
 use render_queue::{Job, JobKind, RenderQueue, RenderResult};
 use serde::Serialize;
@@ -43,9 +43,13 @@ struct Listing {
     files: Vec<FileView>,
     /// Set when git could not report commit state; files then carry no marks.
     git_error: Option<String>,
+    /// Files with non-conforming names imported (or not) just now.
+    imports: Vec<Import>,
 }
 
+/// Import any files with non-conforming names, then list the corpus.
 fn listing(corpus: &Corpus) -> Result<Listing, String> {
+    let imports = corpus.import_strays().map_err(|e| e.to_string())?;
     let entries = corpus.list().map_err(|e| e.to_string())?;
     let (status, git_error) = match corpus.uncommitted() {
         Ok(status) => (Some(status), None),
@@ -62,7 +66,7 @@ fn listing(corpus: &Corpus) -> Result<Listing, String> {
             FileView { entry, uncommitted }
         })
         .collect();
-    Ok(Listing { files, git_error })
+    Ok(Listing { files, git_error, imports })
 }
 
 #[derive(Serialize)]
@@ -207,21 +211,68 @@ fn write_file(
     Ok(commit(&corpus, &name, Change::Saved))
 }
 
-/// Retry a commit that failed earlier. `change` is "created", "saved", or
-/// "corpus" (the marker file's first commit).
+/// Retry a commit that failed earlier. `change` is "created", "saved",
+/// "corpus" (the marker file's first commit), or a rename: "tags", "moved"
+/// (into the incoming folder) or "imported", with `from` the old path.
 #[tauri::command]
 fn retry_commit(
     name: String,
     change: String,
+    from: Option<String>,
     current: State<'_, Current>,
 ) -> Result<CommitOutcome, String> {
     let corpus = current.get()?;
-    if change == "corpus" {
-        let commit_error = corpus.commit_marker().err().map(|e| e.to_string());
-        return Ok(CommitOutcome { commit_error });
-    }
-    let change = if change == "created" { Change::Created } else { Change::Saved };
-    Ok(commit(&corpus, &name, change))
+    let result = match (change.as_str(), from) {
+        ("corpus", _) => corpus.commit_marker(),
+        ("created", _) => corpus.commit(&name, Change::Created),
+        ("saved", _) => corpus.commit(&name, Change::Saved),
+        ("tags", Some(from)) => corpus.commit_rename(
+            &from,
+            &name,
+            &chartographer_corpus::git::message(Change::EditedTags, &Corpus::label(&name)),
+        ),
+        ("moved", Some(from)) => corpus.commit_rename(
+            &from,
+            &name,
+            &chartographer_corpus::git::move_message(&from, chartographer_corpus::INCOMING),
+        ),
+        ("imported", Some(from)) => {
+            let old = from.rsplit('/').next().unwrap_or(&from);
+            corpus.commit_rename(
+                &from,
+                &name,
+                &chartographer_corpus::git::import_message(&Corpus::label(&name), old),
+            )
+        }
+        (other, _) => return Err(format!("cannot retry a commit of kind {other:?}")),
+    };
+    Ok(CommitOutcome { commit_error: result.err().map(|e| e.to_string()) })
+}
+
+/// Replace a file's tags, which renames it, and commit the rename on its own
+/// ("edited tags on <id>"). Save the file's contents first so content and
+/// tag changes stay in separate commits.
+#[tauri::command]
+fn retag_file(
+    name: String,
+    tags: Vec<String>,
+    current: State<'_, Current>,
+) -> Result<Created, String> {
+    let corpus = current.get()?;
+    let entry = corpus.retag(&name, &tags).map_err(|e| e.to_string())?;
+    let commit_error = if entry.name == name {
+        None
+    } else {
+        corpus
+            .commit_rename(
+                &name,
+                &entry.name,
+                &chartographer_corpus::git::message(Change::EditedTags, &Corpus::label(&entry.name)),
+            )
+            .err()
+            .map(|e| e.to_string())
+    };
+    Ok(Created { entry, outcome: CommitOutcome { commit_error } })
 }
 
 /// The start of a file, for the inspector.
@@ -288,6 +339,7 @@ fn main() {
             read_file,
             write_file,
             retry_commit,
+            retag_file,
             peek_file,
             render_preview,
             request_render,

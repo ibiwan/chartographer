@@ -275,6 +275,42 @@ button:disabled { opacity: 0.45; cursor: default; }
 .inspector .filename { margin-top: 2px; color: var(--muted); word-break: break-all; }
 .inspector .pills { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 12px; }
 .inspector .pills .pill { font-size: 12px; padding: 1px 7px; }
+.inspector .pill.tag { display: inline-flex; align-items: center; gap: 3px; padding-right: 2px; }
+.inspector .pill.tag .text { cursor: text; }
+.inspector .pill.tag .remove,
+.inspector .pill.add {
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+}
+.inspector .pill.tag .remove { padding: 0 3px; border-radius: 3px; opacity: 0.5; }
+.inspector .pill.tag:hover .remove { opacity: 1; }
+.inspector .pill.tag .remove:hover { background: var(--line); color: var(--fg); }
+.inspector .pill.add { background: transparent; border: 1px dashed var(--line); padding: 0 8px; }
+.inspector .pill.add:hover { color: var(--fg); border-color: var(--muted); }
+.inspector .pill.tag-input {
+  border: 1px solid var(--accent);
+  color: var(--fg);
+  background: var(--panel);
+  font: 12px inherit;
+  font-family: inherit;
+  outline: none;
+}
+.tag-hint {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: pre;
+  border-radius: 3px;
+}
+.tag-hint.flash { animation: hint-flash 700ms ease-out; }
+@keyframes hint-flash {
+  0%, 30% { color: var(--fg); background: color-mix(in srgb, var(--accent) 30%, transparent); }
+  100% { color: var(--muted); background: transparent; }
+}
 .inspector .state { margin-top: 10px; color: var(--muted); }
 .inspector h3 {
   margin: 22px 0 8px;
