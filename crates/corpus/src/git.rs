@@ -105,6 +105,8 @@ fn run(root: &Path, args: &[&str]) -> Result<String, GitError> {
 
 fn git(root: &Path, args: &[&str]) -> Result<std::process::Output, GitError> {
     Command::new("git")
+        // Corpus filenames hold brackets, which pathspecs would read as globs.
+        .env("GIT_LITERAL_PATHSPECS", "1")
         .arg("-C")
         .arg(root)
         .args(args)
