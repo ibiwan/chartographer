@@ -76,6 +76,8 @@ pub enum Kind {
     Document,
     /// Plain text, `.txt`. Shown as is; nothing to render.
     Text,
+    /// The marker file, [`MARKER`]: corpus settings.
+    Settings,
     /// Anything else.
     Other,
 }
@@ -95,7 +97,7 @@ impl Kind {
             Kind::Formula => Some("typ"),
             Kind::Document => Some("md"),
             Kind::Text => Some("txt"),
-            Kind::Other => None,
+            Kind::Settings | Kind::Other => None,
         }
     }
 }
@@ -218,6 +220,12 @@ impl Corpus {
     pub fn config(&self) -> std::result::Result<Config, String> {
         let text = fs::read_to_string(self.root.join(MARKER)).map_err(|e| format!("{MARKER}: {e}"))?;
         toml::from_str(&text).map_err(|e| format!("{MARKER}: {e}"))
+    }
+
+    /// The marker file as an entry, so it can be shown, opened and saved like
+    /// a snippet. [`Corpus::list`] leaves it out.
+    pub fn marker_entry(&self) -> Entry {
+        Entry { name: MARKER.to_owned(), kind: Kind::Settings, parsed: None }
     }
 
     /// Display name: the directory's own name.
@@ -455,13 +463,9 @@ impl Corpus {
     }
 
     /// Resolve a filename to a path, refusing anything that is not a plain,
-    /// existing file directly in the corpus directory.
+    /// existing file directly in the corpus directory. The marker counts.
     fn path_of(&self, name: &str) -> Result<PathBuf> {
-        let plain = !name.is_empty()
-            && !name.contains(['/', '\\'])
-            && name != "."
-            && name != ".."
-            && name != MARKER;
+        let plain = !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != "..";
         let path = self.root.join(name);
         if plain && path.is_file() {
             Ok(path)
@@ -813,7 +817,9 @@ mod tests {
         fs::write(dir.path().join("cut.txt"), "aé").unwrap(); // é is 2 bytes
         assert_eq!(p.peek("cut.txt", 2).unwrap().text.as_deref(), Some("a"));
         assert!(p.read("../etc/passwd").is_err());
-        assert!(p.read(MARKER).is_err());
+        // The marker can be read and saved like a snippet.
+        assert!(p.read(MARKER).unwrap().starts_with("# Marks"));
+        assert_eq!(p.marker_entry().kind, Kind::Settings);
         assert!(p.read("missing.typ").is_err());
     }
 }

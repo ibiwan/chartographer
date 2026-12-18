@@ -28,10 +28,13 @@ const saveState = $("save-state");
 const IDLE_SAVE_MS = 30_000;
 const PREVIEW_LINES = 20;
 const EXT = { formula: "typ", document: "md", text: "txt" };
+// Kinds edited as plain text, with no rendered pane.
+const PLAIN = new Set(["text", "settings"]);
 const PLACEHOLDER = {
   formula: "Typst math, e.g.  integral_0^1 x^2 dif x = 1/3",
   document: "Markdown",
   text: "Plain text",
+  settings: "[math]\nprelude = '''\n#let up = $smile #h(-.75em) arrow.t$\n'''",
 };
 
 let files = [];            // listing from the backend (with commit state)
@@ -329,7 +332,15 @@ function fileRow(entry) {
   li.classList.toggle("other", entry.kind === "other");
   li.append(newMark());
 
-  if (entry.parsed) {
+  if (entry.kind === "settings") {
+    // The corpus settings file, pinned above the snippets.
+    li.classList.add("settings");
+    li.title = `${entry.name}: corpus settings, including the math prelude`;
+    const n = document.createElement("span");
+    n.className = "settings-name";
+    n.textContent = entry.name;
+    li.append(n);
+  } else if (entry.parsed) {
     const id = document.createElement("span");
     id.className = "id";
     id.textContent = entry.parsed.id;
@@ -461,7 +472,13 @@ async function renderInspector(name) {
     pills.append(add);
     view.append(hint);
   } else {
-    view.append(note("Tags can be edited once this file is imported (it has no id yet)."));
+    view.append(
+      note(
+        entry.kind === "settings"
+          ? "Corpus settings. The [math] prelude here is placed before every formula when it renders."
+          : "Tags can be edited once this file is imported (it has no id yet).",
+      ),
+    );
   }
 
   const state = document.createElement("div");
@@ -778,7 +795,7 @@ function createTab(entry, text) {
   };
   tab.editor.value = text;
   tab.editor.placeholder = PLACEHOLDER[entry.kind];
-  frame.classList.toggle("joined", entry.kind === "text");
+  frame.classList.toggle("joined", PLAIN.has(entry.kind));
   tab.editor.addEventListener("input", () => onEdit(tab));
 
   const el = document.createElement("div");
@@ -899,7 +916,10 @@ function save() {
     const touched = dirty.length > 0 || failedCommits.size > 0;
     for (const tab of dirty) {
       const text = tab.editor.value;
-      if (await write(tab.name, text)) tab.savedText = text;
+      if (await write(tab.name, text)) {
+        tab.savedText = text;
+        if (tab.kind === "settings") settingsChanged();
+      }
       else ok = false;
     }
     for (const [name, change] of [...failedCommits]) {
@@ -916,6 +936,14 @@ function save() {
     return ok;
   });
   return saving;
+}
+
+// The math prelude may have changed: re-render what is showing, and let
+// other tabs re-render when next shown.
+function settingsChanged() {
+  for (const tab of tabs) tab.renderedText = null;
+  if (active) requestRender(active);
+  else if (selected) renderInspector(selected);
 }
 
 async function write(name, text) {
@@ -954,7 +982,7 @@ document.addEventListener("keydown", (e) => {
 const svgUrl = (svg) => "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
 
 function requestRender(tab) {
-  if (tab.kind === "text") return;
+  if (PLAIN.has(tab.kind)) return;
   renderSeq += 1;
   pendingRenders.set(renderSeq, { tab, text: tab.editor.value });
   invoke("request_render", { seq: renderSeq, kind: tab.kind, text: tab.editor.value })

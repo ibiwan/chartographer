@@ -50,7 +50,9 @@ struct Listing {
 /// Import any files with non-conforming names, then list the corpus.
 fn listing(corpus: &Corpus) -> Result<Listing, String> {
     let imports = corpus.import_strays().map_err(|e| e.to_string())?;
-    let entries = corpus.list().map_err(|e| e.to_string())?;
+    // The marker (corpus settings) first, then the snippets.
+    let mut entries = vec![corpus.marker_entry()];
+    entries.extend(corpus.list().map_err(|e| e.to_string())?);
     let (status, git_error) = match corpus.uncommitted() {
         Ok(status) => (Some(status), None),
         Err(e) => (None, Some(e.to_string())),
