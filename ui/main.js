@@ -999,8 +999,13 @@ $("open-corpus").addEventListener("click", openCorpus);
 newFormula.addEventListener("click", () => createFile("formula"));
 newDocument.addEventListener("click", () => createFile("document"));
 
-// Pick up files added, renamed or committed outside the app.
-window.addEventListener("focus", refreshFiles);
+// Pick up files added, renamed or committed outside the app, and edits to
+// the math prelude in chartographer.toml (re-render what is showing).
+window.addEventListener("focus", () => {
+  refreshFiles();
+  if (active) requestRender(active);
+  else if (selected) renderInspector(selected);
+});
 
 getCurrentWindow()
   .onCloseRequested(async (event) => {

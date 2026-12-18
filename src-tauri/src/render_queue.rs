@@ -24,6 +24,8 @@ pub struct Job {
     pub seq: u64,
     pub kind: JobKind,
     pub text: String,
+    /// The corpus's math prelude, or why it could not be read.
+    pub prelude: Result<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,7 +112,14 @@ fn render(renderer: &Renderer, job: Job) -> RenderResult {
     if let JobKind::Document = job.kind {
         return RenderResult::Document { seq: job.seq, html: markdown::to_html(&job.text) };
     }
-    match renderer.render_math(&job.text) {
+    let prelude = match &job.prelude {
+        Ok(p) => p,
+        Err(e) => {
+            let errors = vec![ErrorInfo { message: e.clone(), start: None, end: None }];
+            return RenderResult::Err { seq: job.seq, errors };
+        }
+    };
+    match renderer.render_math(prelude, &job.text) {
         Ok(r) => RenderResult::Formula { seq: job.seq, light: r.light, dark: r.dark },
         Err(diags) => RenderResult::Err {
             seq: job.seq,
@@ -137,7 +146,7 @@ mod tests {
         let queue = RenderQueue { inner: Arc::new((Mutex::new(Slot::default()), Condvar::new())) };
         // Submit several before any worker runs: only the last survives.
         for seq in 1..=5 {
-            queue.submit(Job { seq, kind: JobKind::Formula, text: format!("x^{seq}") });
+            queue.submit(Job { seq, kind: JobKind::Formula, text: format!("x^{seq}"), prelude: Ok(String::new()) });
         }
         let worker = queue.clone();
         thread::spawn(move || {

@@ -281,6 +281,12 @@ fn peek_file(name: String, current: State<'_, Current>) -> Result<Peek, String> 
     current.get()?.peek(&name, 16 * 1024).map_err(|e| e.to_string())
 }
 
+/// The open corpus's math prelude, read fresh so edits to the marker file
+/// apply at the next render.
+fn prelude(current: &Current) -> Result<String, String> {
+    Ok(current.get()?.config()?.math.prelude)
+}
+
 /// Render once, outside the editing queue (for the inspector), on a
 /// background thread so the window stays responsive.
 #[tauri::command]
@@ -288,10 +294,12 @@ async fn render_preview(
     kind: JobKind,
     text: String,
     renderer: State<'_, Arc<Renderer>>,
+    current: State<'_, Current>,
 ) -> Result<RenderResult, String> {
     let renderer = Arc::clone(&renderer);
+    let prelude = prelude(&current);
     tauri::async_runtime::spawn_blocking(move || {
-        render_queue::render_safely(&renderer, Job { seq: 0, kind, text })
+        render_queue::render_safely(&renderer, Job { seq: 0, kind, text, prelude })
     })
     .await
     .map_err(|e| e.to_string())
@@ -299,8 +307,14 @@ async fn render_preview(
 
 /// Queue a render. The result arrives later as a `render` event.
 #[tauri::command]
-fn request_render(seq: u64, kind: JobKind, text: String, queue: State<'_, RenderQueue>) {
-    queue.submit(Job { seq, kind, text });
+fn request_render(
+    seq: u64,
+    kind: JobKind,
+    text: String,
+    queue: State<'_, RenderQueue>,
+    current: State<'_, Current>,
+) {
+    queue.submit(Job { seq, kind, text, prelude: prelude(&current) });
 }
 
 fn main() {

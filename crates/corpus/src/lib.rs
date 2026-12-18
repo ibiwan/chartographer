@@ -31,6 +31,32 @@ use serde::Serialize;
 /// The file whose presence makes a directory a corpus.
 pub const MARKER: &str = "chartographer.toml";
 
+/// What a new corpus's marker file says.
+const MARKER_TEXT: &str = "\
+# Marks this directory as a Chartographer corpus.
+
+# Typst definitions available to every math snippet, e.g.
+# [math]
+# prelude = '''
+# #let up = $smile #h(-.75em) arrow.t$
+# '''
+";
+
+/// Corpus settings, from the marker file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub math: MathConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct MathConfig {
+    /// Typst markup placed before every math snippet when it is rendered:
+    /// `#let` definitions, `#show` and `#set` rules.
+    pub prelude: String,
+}
+
 /// The folder, inside the corpus, that files wait in to be imported.
 pub const INCOMING: &str = "incoming";
 
@@ -178,13 +204,20 @@ impl Corpus {
     pub fn init(dir: impl AsRef<Path>) -> Result<Self> {
         let marker = dir.as_ref().join(MARKER);
         if !marker.exists() {
-            fs::write(&marker, "# Marks this directory as a Chartographer corpus.\n")?;
+            fs::write(&marker, MARKER_TEXT)?;
         }
         Self::open(dir)
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The corpus settings in the marker file, read fresh each call so edits
+    /// apply at once.
+    pub fn config(&self) -> std::result::Result<Config, String> {
+        let text = fs::read_to_string(self.root.join(MARKER)).map_err(|e| format!("{MARKER}: {e}"))?;
+        toml::from_str(&text).map_err(|e| format!("{MARKER}: {e}"))
     }
 
     /// Display name: the directory's own name.
@@ -738,6 +771,18 @@ mod tests {
         assert!(p.list().unwrap().iter().all(|e| e.parsed.is_some()));
         assert!(p.import_strays().unwrap().is_empty());
         assert!(dir.path().join(INCOMING).join(".hidden").exists());
+    }
+
+    #[test]
+    fn reads_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Corpus::init(dir.path()).unwrap();
+        // The commented example in a new marker defines nothing.
+        assert_eq!(p.config().unwrap(), Config::default());
+        fs::write(dir.path().join(MARKER), "[math]\nprelude = '''\n#let up = $arrow.t$\n'''\n").unwrap();
+        assert_eq!(p.config().unwrap().math.prelude, "#let up = $arrow.t$\n");
+        fs::write(dir.path().join(MARKER), "[math\n").unwrap();
+        assert!(p.config().unwrap_err().starts_with(MARKER));
     }
 
     #[test]

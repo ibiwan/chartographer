@@ -1,7 +1,7 @@
 //! In-process Typst math rendering.
 //!
-//! A formula is rendered in isolation: it gets a fixed prelude (page and text
-//! setup) and nothing else — no inherited macros, definitions or scope.
+//! A formula is rendered on its own: fixed page and text setup, then the
+//! corpus prelude (the caller's `#let` definitions and rules), then the math.
 //! The `$ ... $` delimiters are added here; the caller passes only the math.
 
 pub mod markdown;
@@ -43,7 +43,7 @@ pub struct Renderer {
     library: LazyHash<Library>,
     book: LazyHash<FontBook>,
     fonts: Vec<Font>,
-    /// Successful renders keyed by formula text. Cleared wholesale when it
+    /// Successful renders keyed by prelude and formula text. Cleared wholesale when it
     /// grows large; a placeholder until the content-hash cache exists.
     cache: Mutex<HashMap<String, Rendered>>,
 }
@@ -70,43 +70,54 @@ impl Renderer {
     }
 
     /// Render display math to light and dark SVGs. `math` is the bare formula
-    /// body, without `$` delimiters.
-    pub fn render_math(&self, math: &str) -> Result<Rendered, Vec<Diagnostic>> {
-        if let Some(hit) = self.cache.lock().unwrap().get(math) {
+    /// body, without `$` delimiters; `prelude` is Typst markup placed before
+    /// it (definitions shared by every formula), possibly empty.
+    pub fn render_math(&self, prelude: &str, math: &str) -> Result<Rendered, Vec<Diagnostic>> {
+        let key = format!("{prelude}\0{math}");
+        if let Some(hit) = self.cache.lock().unwrap().get(&key) {
             return Ok(hit.clone());
         }
         let rendered = Rendered {
-            light: self.render_one(math, LIGHT_FILL)?,
-            dark: self.render_one(math, DARK_FILL)?,
+            light: self.render_one(prelude, math, LIGHT_FILL)?,
+            dark: self.render_one(prelude, math, DARK_FILL)?,
         };
         let mut cache = self.cache.lock().unwrap();
         if cache.len() >= CACHE_LIMIT {
             cache.clear();
         }
-        cache.insert(math.to_owned(), rendered.clone());
+        cache.insert(key, rendered.clone());
         Ok(rendered)
     }
 
-    fn render_one(&self, math: &str, fill: &str) -> Result<String, Vec<Diagnostic>> {
-        let prelude = format!(
+    fn render_one(&self, prelude: &str, math: &str, fill: &str) -> Result<String, Vec<Diagnostic>> {
+        let setup = format!(
             "#set page(width: auto, height: auto, margin: 4pt, fill: none)\n\
-             #set text(fill: rgb(\"{fill}\"), size: 16pt)\n\
-             $ "
+             #set text(fill: rgb(\"{fill}\"), size: 16pt)\n"
         );
-        let offset = prelude.len();
-        let text = format!("{prelude}{math} $\n");
+        let prelude_at = setup.len();
+        let offset = prelude_at + prelude.len() + "\n$ ".len();
+        let text = format!("{setup}{prelude}\n$ {math} $\n");
         let world = MathWorld { renderer: self, source: Source::detached(text) };
 
         let doc = typst::compile::<PagedDocument>(&world).output.map_err(|errors| {
             errors
                 .iter()
                 .filter(|d| d.severity == Severity::Error)
-                .map(|d| Diagnostic {
-                    message: d.message.to_string(),
-                    range: world
-                        .range(d.span)
-                        .filter(|r| r.start >= offset && r.end <= offset + math.len())
-                        .map(|r| r.start - offset..r.end - offset),
+                .map(|d| {
+                    let range = world.range(d.span);
+                    let message = d.message.to_string();
+                    match range {
+                        // In the math: point at it.
+                        Some(r) if r.start >= offset && r.end <= offset + math.len() => {
+                            Diagnostic { message, range: Some(r.start - offset..r.end - offset) }
+                        }
+                        // In the prelude: say so, with its line.
+                        Some(r) if r.start >= prelude_at && r.start < prelude_at + prelude.len() => {
+                            let line = prelude[..r.start - prelude_at].matches('\n').count() + 1;
+                            Diagnostic { message: format!("math prelude, line {line}: {message}"), range: None }
+                        }
+                        _ => Diagnostic { message, range: None },
+                    }
                 })
                 .collect::<Vec<_>>()
         })?;
@@ -169,7 +180,7 @@ mod tests {
 
     #[test]
     fn renders_simple_formula() {
-        let r = Renderer::new().render_math("x^2 + 1").unwrap();
+        let r = Renderer::new().render_math("", "x^2 + 1").unwrap();
         assert!(r.light.starts_with("<svg"));
         assert!(r.dark.starts_with("<svg"));
         assert_ne!(r.light, r.dark);
@@ -177,13 +188,29 @@ mod tests {
 
     #[test]
     fn renders_empty_formula() {
-        assert!(Renderer::new().render_math("").is_ok());
+        assert!(Renderer::new().render_math("", "").is_ok());
+    }
+
+    #[test]
+    fn prelude_definitions_apply() {
+        let renderer = Renderer::new();
+        let prelude = "#let up = $smile #h(-.75em) arrow.t$\n";
+        assert!(renderer.render_math(prelude, "x up y").is_ok());
+        // Without the prelude, `up` is unknown.
+        assert!(renderer.render_math("", "x up y").is_err());
+    }
+
+    #[test]
+    fn prelude_errors_name_their_line() {
+        let errs = Renderer::new().render_math("#let a = 1\n#nope", "x").unwrap_err();
+        assert!(errs[0].message.starts_with("math prelude, line 2:"), "{}", errs[0].message);
+        assert!(errs[0].range.is_none());
     }
 
     #[test]
     fn error_range_points_into_math() {
         let math = "x + #nope";
-        let errs = Renderer::new().render_math(math).unwrap_err();
+        let errs = Renderer::new().render_math("#let a = 1", math).unwrap_err();
         assert!(!errs.is_empty());
         let r = errs[0].range.clone().expect("range in user text");
         assert!(math[r].contains("nope"));
