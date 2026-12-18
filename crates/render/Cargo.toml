@@ -1,0 +1,12 @@
+[package]
+name = "chartographer-render"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+typst.workspace = true
+typst-svg.workspace = true
+typst-assets.workspace = true
+typst-layout.workspace = true
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }

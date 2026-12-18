@@ -1,0 +1,15 @@
+[package]
+name = "chartographer"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2.8", features = [] }
+
+[dependencies]
+tauri = { version = "2.13", features = [] }
+serde = { version = "1", features = ["derive"] }
+chartographer-render = { path = "../crates/render" }
+chartographer-corpus = { path = "../crates/corpus" }
+tauri-plugin-dialog = "2.8"
