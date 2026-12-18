@@ -8,8 +8,16 @@
 //! from Chartographer's own source repository (the tool repo).
 //!
 //! Filenames are `<id> [tag] [key=value] ... .<ext>`, where the id is short,
-//! random and tool-generated. Files that do not parse are still listed (expose,
-//! don't enforce), just without an id or tags.
+//! random and tool-generated, and the tags are in plain string order with no
+//! duplicates. Tags use `a-z 0-9`, space, `.`, `-` and `_`, plus at most one
+//! `=` between a key and a value.
+//!
+//! Files whose names do not parse are moved to the [`INCOMING`] folder when
+//! found, and everything in that folder is imported
+//! ([`Corpus::import_strays`]): renamed into the corpus with a fresh id plus a
+//! tag holding the old name. Until that succeeds a stray is still listed, just
+//! without an id. Both routes in pass through the folder, so they share one
+//! import step.
 
 pub mod git;
 
@@ -22,6 +30,12 @@ use serde::Serialize;
 
 /// The file whose presence makes a directory a corpus.
 pub const MARKER: &str = "chartographer.toml";
+
+/// The folder, inside the corpus, that files wait in to be imported.
+pub const INCOMING: &str = "incoming";
+
+/// Longest filename most filesystems allow, in bytes.
+pub const MAX_NAME: usize = 255;
 
 /// Length of a generated id.
 pub const ID_LEN: usize = 6;
@@ -66,6 +80,16 @@ pub struct Tag {
     pub value: Option<String>,
 }
 
+impl fmt::Display for Tag {
+    /// The tag as written between the brackets: `key` or `key=value`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.value {
+            Some(v) => write!(f, "{}={v}", self.key),
+            None => f.write_str(&self.key),
+        }
+    }
+}
+
 /// The parts of a conforming filename.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ParsedName {
@@ -99,6 +123,14 @@ pub enum Error {
     NotACorpus(PathBuf),
     /// The name is not a plain file in the corpus directory.
     BadName(String),
+    /// The file's name has no id, so it has no tags to edit.
+    NoId(String),
+    /// Not a valid tag.
+    BadTag(String),
+    /// A rename would replace this existing file.
+    Exists(String),
+    /// The resulting filename would be longer than filesystems allow.
+    TooLong(String),
     Io(io::Error),
 }
 
@@ -107,6 +139,10 @@ impl fmt::Display for Error {
         match self {
             Error::NotACorpus(p) => write!(f, "{} has no {MARKER}", p.display()),
             Error::BadName(n) => write!(f, "not a file in this corpus: {n}"),
+            Error::NoId(n) => write!(f, "{n} has no id yet (it has not been imported)"),
+            Error::BadTag(t) => write!(f, "not a valid tag: {t:?}"),
+            Error::Exists(n) => write!(f, "{n} already exists"),
+            Error::TooLong(n) => write!(f, "filename too long ({} bytes, at most {MAX_NAME}): {n}", n.len()),
             Error::Io(e) => e.fmt(f),
         }
     }
@@ -186,13 +222,9 @@ impl Corpus {
     /// Create a new empty file of `kind` with a fresh id and no tags.
     pub fn create(&self, kind: Kind) -> Result<Entry> {
         let ext = kind.ext().ok_or_else(|| Error::BadName("no extension for kind".into()))?;
-        let taken: Vec<String> =
-            self.list()?.into_iter().filter_map(|e| e.parsed.map(|p| p.id)).collect();
+        let taken = self.taken_ids()?;
         loop {
-            let id = new_id();
-            if taken.contains(&id) {
-                continue;
-            }
+            let id = fresh_id(&taken);
             let name = format!("{id}.{ext}");
             match fs::OpenOptions::new().write(true).create_new(true).open(self.root.join(&name)) {
                 Ok(_) => return Ok(entry_for(name)),
@@ -200,6 +232,138 @@ impl Corpus {
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    fn taken_ids(&self) -> Result<Vec<String>> {
+        Ok(self.list()?.into_iter().filter_map(|e| e.parsed.map(|p| p.id)).collect())
+    }
+
+    /// Replace a file's tags, renaming it. The id and extension stay; the tags
+    /// are put in canonical order with duplicates folded. Returns the entry
+    /// under its new name (the same name when nothing changed). Does not commit.
+    pub fn retag(&self, name: &str, tags: &[String]) -> Result<Entry> {
+        let path = self.path_of(name)?;
+        let (stem, ext) = split_ext(name);
+        let parsed = parse_stem(stem).ok_or_else(|| Error::NoId(name.to_owned()))?;
+        let tags = tags
+            .iter()
+            .map(|t| parse_tag(t).ok_or_else(|| Error::BadTag(t.clone())))
+            .collect::<Result<Vec<_>>>()?;
+        let new = build_name(&parsed.id, &tags, ext);
+        if new == name {
+            return Ok(entry_for(new));
+        }
+        self.rename(&path, &new)?;
+        Ok(entry_for(new))
+    }
+
+    /// Rename `from` (a path in the corpus) to the plain name `to`, refusing to
+    /// replace an existing file or to make a name longer than [`MAX_NAME`].
+    fn rename(&self, from: &Path, to: &str) -> Result<()> {
+        if to.len() > MAX_NAME {
+            return Err(Error::TooLong(to.to_owned()));
+        }
+        let target = self.root.join(to);
+        // On case-insensitive filesystems a case-only rename "exists" already.
+        let same_file = target.canonicalize().ok() == from.canonicalize().ok();
+        if target.exists() && !same_file {
+            return Err(Error::Exists(to.to_owned()));
+        }
+        fs::rename(from, target)?;
+        Ok(())
+    }
+
+    /// Move every file whose name does not parse into [`INCOMING`], then
+    /// import everything in that folder, committing each step. Returns the
+    /// steps in order. On import, a name that is already `<id> [tags]` but
+    /// with characters tags may not hold keeps its id and gets cleaned tags;
+    /// any other name gets a fresh id and one tag made from the old name.
+    pub fn import_strays(&self) -> Result<Vec<Import>> {
+        let mut steps = Vec::new();
+        for entry in self.list()? {
+            if entry.parsed.is_none() {
+                steps.push(self.move_to_incoming(&entry.name));
+            }
+        }
+        let mut taken = self.taken_ids()?;
+        for name in self.incoming()? {
+            let from = format!("{INCOMING}/{name}");
+            let to = import_name(&name, || fresh_id(&taken));
+            let mut step = Import::new(ImportStep::Imported, &from);
+            match self.rename(&self.root.join(&from), &to) {
+                Ok(()) => {
+                    let id = Self::label(&to);
+                    taken.push(id.clone());
+                    step.commit_error = self
+                        .commit_rename(&from, &to, &git::import_message(&id, &name))
+                        .err()
+                        .map(|e| e.to_string());
+                    step.to = Some(to);
+                }
+                Err(e) => step.error = Some(format!("could not import {from}: {e}")),
+            }
+            steps.push(step);
+        }
+        Ok(steps)
+    }
+
+    fn move_to_incoming(&self, name: &str) -> Import {
+        let mut step = Import::new(ImportStep::Moved, name);
+        let Ok(path) = self.path_of(name) else {
+            // Not addressable (a name that is not UTF-8): leave it listed.
+            step.error = Some(format!("{name}: name is not valid UTF-8, so it cannot be moved to {INCOMING}"));
+            return step;
+        };
+        let to = format!("{INCOMING}/{name}");
+        let moved = fs::create_dir_all(self.root.join(INCOMING))
+            .map_err(Error::from)
+            .and_then(|()| self.rename(&path, &to));
+        match moved {
+            Ok(()) => {
+                step.commit_error = self
+                    .commit_rename(name, &to, &git::move_message(name, INCOMING))
+                    .err()
+                    .map(|e| e.to_string());
+                step.to = Some(to);
+            }
+            Err(e) => step.error = Some(format!("could not move {name} to {INCOMING}: {e}")),
+        }
+        step
+    }
+
+    /// Plain, non-hidden files waiting in [`INCOMING`] (none if it is missing).
+    fn incoming(&self) -> Result<Vec<String>> {
+        let dir = self.root.join(INCOMING);
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut names = Vec::new();
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            if !item.file_type()?.is_file() {
+                continue;
+            }
+            // A name that is not UTF-8 cannot be addressed; it stays there.
+            if let Ok(name) = item.file_name().into_string() {
+                if !name.starts_with('.') {
+                    names.push(name);
+                }
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    /// Commit a rename as one change (the old name's removal and the new
+    /// name's addition, nothing else).
+    pub fn commit_rename(&self, from: &str, to: &str, message: &str) -> std::result::Result<bool, git::GitError> {
+        git::commit_paths(&self.root, &[from, to], message)
+    }
+
+    /// The id of a file, or its whole name when the name does not parse: what
+    /// commit messages call it.
+    pub fn label(name: &str) -> String {
+        parse_stem(split_ext(name).0).map(|p| p.id).unwrap_or_else(|| name.to_owned())
     }
 
     /// Names of files whose contents are not in the last commit (`None`: the
@@ -217,8 +381,7 @@ impl Corpus {
     /// Stage and commit one file in the corpus repo (creating the repo if
     /// needed). Returns `Ok(false)` when there was nothing to commit.
     pub fn commit(&self, name: &str, change: git::Change) -> std::result::Result<bool, git::GitError> {
-        let label = parse_stem(split_ext(name).0).map(|p| p.id).unwrap_or_else(|| name.to_owned());
-        git::commit_file(&self.root, name, &git::message(change, &label))
+        git::commit_file(&self.root, name, &git::message(change, &Self::label(name)))
     }
 
     /// The start of a file, for previews: at most `limit` bytes, decoded as
@@ -275,6 +438,126 @@ impl Corpus {
     }
 }
 
+/// Which import step a file went through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ImportStep {
+    /// A stray in the corpus moved into [`INCOMING`].
+    Moved,
+    /// A file in [`INCOMING`] renamed into the corpus.
+    Imported,
+}
+
+/// The outcome of one import step for one file. Paths are relative to the
+/// corpus root (`incoming/<name>` for the folder).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Import {
+    pub step: ImportStep,
+    pub from: String,
+    /// The new name, if the file was renamed.
+    pub to: Option<String>,
+    /// Why the file could not be renamed.
+    pub error: Option<String>,
+    /// Renamed, but the commit failed.
+    pub commit_error: Option<String>,
+}
+
+impl Import {
+    fn new(step: ImportStep, from: &str) -> Self {
+        Self { step, from: from.to_owned(), to: None, error: None, commit_error: None }
+    }
+}
+
+/// The corpus-format name for a file whose name does not parse.
+fn import_name(from: &str, fresh: impl FnOnce() -> String) -> String {
+    let (stem, ext) = split_ext(from);
+    if let Some((id, tags)) = loose_parse(stem) {
+        let tags: Vec<Tag> = tags.iter().filter_map(|t| parse_tag(&clean_tag(t, true))).collect();
+        return build_name(id, &tags, ext);
+    }
+    let id = fresh();
+    let mut tag = clean_tag(stem, false);
+    let bare = build_name(&id, &[], ext);
+    // Leave room for " []" and keep the whole name within MAX_NAME.
+    let room = MAX_NAME.saturating_sub(bare.len() + 3);
+    if tag.len() > room {
+        tag.truncate(room); // ASCII only, so any cut is a character boundary
+        tag = tag.trim_end().to_owned();
+    }
+    let tags: Vec<Tag> = parse_tag(&tag).into_iter().collect();
+    build_name(&id, &tags, ext)
+}
+
+/// `<id>` followed by bracketed groups, with any contents: a name meant to be
+/// in the corpus format whose tags need cleaning.
+fn loose_parse(stem: &str) -> Option<(&str, Vec<&str>)> {
+    let (id, mut rest) = stem.split_once(' ').unwrap_or((stem, ""));
+    if !is_id(id) {
+        return None;
+    }
+    let mut tags = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return Some((id, tags));
+        }
+        rest = rest.strip_prefix('[')?;
+        let end = rest.find(']')?;
+        tags.push(&rest[..end]);
+        rest = &rest[end + 1..];
+    }
+}
+
+/// The filename for an id, tags and extension: tags in plain string order,
+/// duplicates folded.
+pub fn build_name(id: &str, tags: &[Tag], ext: &str) -> String {
+    let mut texts: Vec<String> = tags.iter().map(Tag::to_string).collect();
+    texts.sort();
+    texts.dedup();
+    let mut name = id.to_owned();
+    for t in texts {
+        name.push_str(" [");
+        name.push_str(&t);
+        name.push(']');
+    }
+    if !ext.is_empty() {
+        name.push('.');
+        name.push_str(ext);
+    }
+    name
+}
+
+/// Characters a tag key or value may hold (besides the one `=`).
+pub fn is_tag_char(c: char) -> bool {
+    matches!(c, 'a'..='z' | '0'..='9' | ' ' | '.' | '-' | '_')
+}
+
+/// Make any text into a valid tag (or the empty string): lowercase it, drop
+/// characters tags may not hold, keep the first `=` if `allow_eq`, and trim
+/// spaces around the key and value.
+pub fn clean_tag(s: &str, allow_eq: bool) -> String {
+    let mut out = String::new();
+    let mut eq = false;
+    for c in s.chars() {
+        let c = if c.is_whitespace() { ' ' } else { c.to_ascii_lowercase() };
+        if is_tag_char(c) && !(c == ' ' && out.ends_with(' ')) {
+            out.push(c);
+        } else if c == '=' && allow_eq && !eq {
+            eq = true;
+            out.push('=');
+        }
+    }
+    match out.split_once('=') {
+        Some((k, v)) => match (k.trim(), v.trim()) {
+            ("", v) => v.to_owned(),
+            (k, "") => k.to_owned(),
+            (k, v) => format!("{k}={v}"),
+        },
+        None => out.trim().to_owned(),
+    }
+}
+
 fn entry_for(name: String) -> Entry {
     let (stem, ext) = split_ext(&name);
     Entry { kind: Kind::from_ext(ext), parsed: parse_stem(stem), name }
@@ -282,8 +565,19 @@ fn entry_for(name: String) -> Entry {
 
 fn split_ext(name: &str) -> (&str, &str) {
     match name.rfind('.') {
-        Some(i) if i > 0 => (&name[..i], &name[i + 1..]),
+        // A dot inside the last tag is not an extension: "<id> [v1.2]".
+        Some(i) if i > 0 && !name[i + 1..].contains(']') => (&name[..i], &name[i + 1..]),
         _ => (name, ""),
+    }
+}
+
+/// A random id not in `taken`.
+fn fresh_id(taken: &[String]) -> String {
+    loop {
+        let id = new_id();
+        if !taken.contains(&id) {
+            return id;
+        }
     }
 }
 
@@ -327,16 +621,17 @@ pub fn parse_stem(stem: &str) -> Option<ParsedName> {
     Some(ParsedName { id: id.to_owned(), tags })
 }
 
-fn parse_tag(s: &str) -> Option<Tag> {
-    if s.is_empty() || s.contains('[') {
-        return None;
-    }
+/// A tag as written between brackets. Keys and values are non-empty, use only
+/// [`is_tag_char`] characters, and do not start or end with a space.
+pub fn parse_tag(s: &str) -> Option<Tag> {
+    let part = |p: &str| {
+        !p.is_empty() && !p.starts_with(' ') && !p.ends_with(' ') && p.chars().all(is_tag_char)
+    };
     match s.split_once('=') {
-        Some((k, v)) if !k.is_empty() && !v.contains('=') => {
-            Some(Tag { key: k.to_owned(), value: Some(v.to_owned()) })
-        }
+        Some((k, v)) if part(k) && part(v) => Some(Tag { key: k.to_owned(), value: Some(v.to_owned()) }),
         Some(_) => None,
-        None => Some(Tag { key: s.to_owned(), value: None }),
+        None if part(s) => Some(Tag { key: s.to_owned(), value: None }),
+        None => None,
     }
 }
 
@@ -359,9 +654,90 @@ mod tests {
         assert_eq!(p.tags[1], Tag { key: "chapter".into(), value: Some("2".into()) });
         assert_eq!(parse_stem("10r28h [two words]").unwrap().tags[0].key, "two words");
 
-        for bad in ["", "notes", "10R28H", "10r28", "10r28h [", "10r28h [a=b=c]", "10r28h  [x]", "10r28h [x]y"] {
+        for bad in [
+            "", "notes", "10R28H", "10r28", "10r28h [", "10r28h [a=b=c]", "10r28h  [x]",
+            "10r28h [x]y", "10r28h [Caps]", "10r28h [=x]", "10r28h [x=]", "10r28h [ x]", "10r28h [a/b]",
+        ] {
             assert_eq!(parse_stem(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn cleans_tags() {
+        assert_eq!(clean_tag("Notes  From\tElsewhere!", false), "notes from elsewhere");
+        assert_eq!(clean_tag(" Chapter = 2 = b ", true), "chapter=2 b");
+        assert_eq!(clean_tag("=x", true), "x");
+        assert_eq!(clean_tag("a=b", false), "ab");
+        assert_eq!(clean_tag("ünï©ode", false), "node");
+        assert_eq!(clean_tag("!!!", true), "");
+    }
+
+    #[test]
+    fn builds_canonical_names() {
+        let t = |s: &str| parse_tag(s).unwrap();
+        let tags = [t("draft"), t("chapter=2"), t("draft"), t("chapter=10")];
+        assert_eq!(build_name("10r28h", &tags, "typ"), "10r28h [chapter=10] [chapter=2] [draft].typ");
+        assert_eq!(build_name("10r28h", &[], ""), "10r28h");
+        assert_eq!(split_ext("10r28h [v1.2]"), ("10r28h [v1.2]", ""));
+        assert_eq!(split_ext("10r28h [v1.2].md"), ("10r28h [v1.2]", "md"));
+    }
+
+    #[test]
+    fn import_names() {
+        let id = || "aaaaaa".to_owned();
+        assert_eq!(import_name("Notes from Elsewhere.txt", id), "aaaaaa [notes from elsewhere].txt");
+        assert_eq!(import_name("blob", id), "aaaaaa [blob]");
+        assert_eq!(import_name("!!!.svg", id), "aaaaaa.svg");
+        // Meant to be in the format: keep the id, clean the tags.
+        assert_eq!(import_name("10r28h [Draft] [Chapter = 2].typ", id), "10r28h [chapter=2] [draft].typ");
+        let long = format!("{}.md", "x".repeat(300));
+        let name = import_name(&long, id);
+        assert!(name.len() <= MAX_NAME && parse_stem(split_ext(&name).0).is_some(), "{name}");
+    }
+
+    #[test]
+    fn retags_and_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Corpus::init(dir.path()).unwrap();
+        let f = p.create(Kind::Formula).unwrap();
+        let id = f.parsed.unwrap().id;
+
+        let e = p.retag(&f.name, &["draft".into(), "chapter=2".into(), "draft".into()]).unwrap();
+        assert_eq!(e.name, format!("{id} [chapter=2] [draft].typ"));
+        assert!(!dir.path().join(&f.name).exists());
+        // Nothing changes: same name back.
+        assert_eq!(p.retag(&e.name, &["draft".into(), "chapter=2".into()]).unwrap().name, e.name);
+        assert!(matches!(p.retag(&e.name, &["Bad".into()]), Err(Error::BadTag(_))));
+        assert!(matches!(p.retag(&e.name, &["x".repeat(300)]), Err(Error::TooLong(_))));
+        fs::write(dir.path().join(format!("{id} [x].typ")), "").unwrap();
+        assert!(matches!(p.retag(&e.name, &["x".into()]), Err(Error::Exists(_))));
+        fs::remove_file(dir.path().join(format!("{id} [x].typ"))).unwrap();
+
+        fs::write(dir.path().join("Stray Notes.txt"), "hi").unwrap();
+        assert!(matches!(p.retag("Stray Notes.txt", &[]), Err(Error::NoId(_))));
+        // Dropped straight into the incoming folder: imported the same way.
+        fs::create_dir(dir.path().join(INCOMING)).unwrap();
+        fs::write(dir.path().join(INCOMING).join("dropped.md"), "d").unwrap();
+        fs::write(dir.path().join(INCOMING).join(".hidden"), "").unwrap();
+
+        let steps = p.import_strays().unwrap();
+        let summary: Vec<_> = steps.iter().map(|s| (s.step, s.from.as_str(), s.error.is_none())).collect();
+        assert_eq!(
+            summary,
+            [
+                (ImportStep::Moved, "Stray Notes.txt", true),
+                (ImportStep::Imported, "incoming/Stray Notes.txt", true),
+                (ImportStep::Imported, "incoming/dropped.md", true),
+            ]
+        );
+        assert_eq!(steps[0].to.as_deref(), Some("incoming/Stray Notes.txt"));
+        let to = steps[1].to.as_deref().unwrap();
+        assert!(to.ends_with(" [stray notes].txt"), "{to}");
+        assert_eq!(p.read(to).unwrap(), "hi");
+        assert!(steps[2].to.as_deref().unwrap().ends_with(" [dropped].md"));
+        assert!(p.list().unwrap().iter().all(|e| e.parsed.is_some()));
+        assert!(p.import_strays().unwrap().is_empty());
+        assert!(dir.path().join(INCOMING).join(".hidden").exists());
     }
 
     #[test]
@@ -377,7 +753,7 @@ mod tests {
         fs::write(dir.path().join("stray notes.txt"), "").unwrap();
 
         let list = p.list().unwrap();
-        assert_eq!(list.len(), 3);
+        assert_eq!(list.len(), 3); // listing alone never imports
         assert!(list.iter().any(|e| e.name == "stray notes.txt"
             && e.kind == Kind::Text
             && e.parsed.is_none()));

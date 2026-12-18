@@ -48,17 +48,46 @@ pub fn ensure_repo(root: &Path) -> Result<(), GitError> {
     run(root, &["init", "--quiet"]).map(|_| ())
 }
 
+/// The commit message for a file moved into a folder of the corpus.
+pub fn move_message(name: &str, folder: &str) -> String {
+    format!("moved {name} to {folder}")
+}
+
+/// The commit message for a file imported under a new name.
+pub fn import_message(id: &str, from: &str) -> String {
+    format!("imported {id} from {from}")
+}
+
 /// Stage and commit exactly one file. Returns `false` when there was nothing
 /// to commit (the file already matches the last commit).
 pub fn commit_file(root: &Path, name: &str, message: &str) -> Result<bool, GitError> {
+    commit_paths(root, &[name], message)
+}
+
+/// Stage and commit exactly these paths, as they are on disk now: a path that
+/// no longer exists is committed as removed (a rename is its old and new
+/// names). Returns `false` when none of them differ from the last commit.
+pub fn commit_paths(root: &Path, names: &[&str], message: &str) -> Result<bool, GitError> {
     ensure_repo(root)?;
-    run(root, &["add", "--", name])?;
-    if staged_unchanged(root, name)? {
+    for &name in names {
+        if root.join(name).exists() {
+            run(root, &["add", "--", name])?;
+        } else {
+            run(root, &["rm", "--cached", "--quiet", "--ignore-unmatch", "--", name])?;
+        }
+    }
+    let mut args = vec!["diff", "--cached", "--no-renames", "--name-only", "-z", "--"];
+    args.extend_from_slice(names);
+    let changed = run(root, &args)?;
+    let changed: Vec<&str> = changed.split('\0').filter(|s| !s.is_empty()).collect();
+    if changed.is_empty() {
         return Ok(false);
     }
-    // With a path given, git commits only that path, even if other files
+    // With paths given, git commits only those paths, even if other files
     // happen to be staged.
-    run(root, &["commit", "--quiet", "-m", message, "--", name])?;
+    let mut args = vec!["commit", "--quiet", "-m", message, "--"];
+    args.extend_from_slice(&changed);
+    run(root, &args)?;
     Ok(true)
 }
 
@@ -83,15 +112,6 @@ pub fn uncommitted(root: &Path) -> Result<Option<HashSet<String>>, GitError> {
         }
     }
     Ok(Some(names))
-}
-
-fn staged_unchanged(root: &Path, name: &str) -> Result<bool, GitError> {
-    let out = git(root, &["diff", "--cached", "--quiet", "--", name])?;
-    match out.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err(failure("diff", &out)),
-    }
 }
 
 fn run(root: &Path, args: &[&str]) -> Result<String, GitError> {
@@ -214,6 +234,47 @@ mod tests {
         let mut names: Vec<_> = names.into_iter().collect();
         names.sort();
         assert_eq!(names, ["edited.md", "new [tag=a b].md"]);
+    }
+
+    #[test]
+    fn commits_a_rename_as_one_change() {
+        let dir = repo();
+        let root = dir.path();
+        fs::write(root.join("a [x].md"), "a").unwrap();
+        fs::write(root.join("a x.md"), "glob bait").unwrap();
+        commit_file(root, "a [x].md", "created a").unwrap();
+        fs::rename(root.join("a [x].md"), root.join("a [y].md")).unwrap();
+        assert!(commit_paths(root, &["a [x].md", "a [y].md"], "edited tags on a").unwrap());
+        let files = run(root, &["show", "--name-status", "--no-renames", "--format=", "HEAD"]).unwrap();
+        assert_eq!(files.trim(), "D\ta [x].md\nA\ta [y].md");
+        // "a x.md" matches the glob "a [x].md" but was never committed.
+        assert_eq!(run(root, &["ls-files"]).unwrap().trim(), "a [y].md");
+
+        // An old name that was never committed: only the new one is added.
+        fs::write(root.join("stray.txt"), "s").unwrap();
+        fs::rename(root.join("stray.txt"), root.join("b [stray].txt")).unwrap();
+        assert!(commit_paths(root, &["stray.txt", "b [stray].txt"], "imported b from stray.txt").unwrap());
+        assert!(!commit_paths(root, &["stray.txt", "b [stray].txt"], "again").unwrap());
+        assert_eq!(log(root)[0], "imported b from stray.txt");
+    }
+
+    #[test]
+    fn strays_commit_a_move_then_an_import() {
+        let dir = repo();
+        let root = dir.path();
+        let corpus = crate::Corpus::init(root).unwrap();
+        fs::write(root.join("Notes.txt"), "n").unwrap();
+        commit_file(root, "Notes.txt", "added by hand").unwrap();
+
+        let steps = corpus.import_strays().unwrap();
+        assert!(steps.iter().all(|s| s.error.is_none() && s.commit_error.is_none()), "{steps:?}");
+        let id = crate::Corpus::label(steps[1].to.as_deref().unwrap());
+        assert_eq!(
+            log(root),
+            [format!("imported {id} from Notes.txt"), "moved Notes.txt to incoming".into(), "added by hand".into()]
+        );
+        let tracked = run(root, &["ls-files"]).unwrap();
+        assert_eq!(tracked.trim(), format!("{id} [notes].txt"));
     }
 
     #[test]
