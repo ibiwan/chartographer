@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Chartographer</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main id="document-view" class="document-view">
+    <textarea id="editor" class="editor" aria-label="Source" spellcheck="false"
+      autocomplete="off" autocapitalize="off" autocorrect="off" disabled></textarea>
+    <div id="preview" class="preview" aria-label="Rendered">
+      <picture id="formula" class="formula" hidden>
+        <source media="(prefers-color-scheme: dark)">
+        <img alt="">
+      </picture>
+      <article id="markdown" class="document" hidden></article>
+    </div>
+
+    <footer class="status">
+      <span id="message" class="message" aria-live="polite"></span>
+      <span id="problems" class="problems" aria-live="polite" hidden></span>
+      <span id="save-state" class="save-state"></span>
+    </footer>
+  </main>
+
+  <script src="common.js"></script>
+  <script src="document.js"></script>
+</body>
+</html>

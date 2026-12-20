@@ -228,6 +228,11 @@ impl Corpus {
         Entry { name: MARKER.to_owned(), kind: Kind::Settings, parsed: None }
     }
 
+    /// A file's entry from its name alone.
+    pub fn entry(&self, name: &str) -> Entry {
+        if name == MARKER { self.marker_entry() } else { entry_for(name.to_owned()) }
+    }
+
     /// Display name: the directory's own name.
     pub fn name(&self) -> String {
         self.root
@@ -595,6 +600,14 @@ pub fn clean_tag(s: &str, allow_eq: bool) -> String {
     }
 }
 
+impl Entry {
+    /// For window titles: the id and all tags, or the whole filename when it
+    /// does not parse.
+    pub fn title(&self) -> &str {
+        if self.parsed.is_some() { split_ext(&self.name).0 } else { &self.name }
+    }
+}
+
 fn entry_for(name: String) -> Entry {
     let (stem, ext) = split_ext(&name);
     Entry { kind: Kind::from_ext(ext), parsed: parse_stem(stem), name }
@@ -820,6 +833,8 @@ mod tests {
         // The marker can be read and saved like a snippet.
         assert!(p.read(MARKER).unwrap().starts_with("# Marks"));
         assert_eq!(p.marker_entry().kind, Kind::Settings);
+        assert_eq!(p.entry(MARKER).title(), MARKER);
+        assert_eq!(p.entry("10r28h [chapter=2] [v1.2].typ").title(), "10r28h [chapter=2] [v1.2]");
         assert!(p.read("missing.typ").is_err());
     }
 }

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod documents;
 mod render_queue;
 
 use std::sync::{Arc, Mutex};
@@ -7,10 +8,41 @@ use std::sync::{Arc, Mutex};
 use chartographer_corpus::git::Change;
 use chartographer_corpus::{Corpus, Entry, Import, Kind, MARKER, Peek};
 use chartographer_render::Renderer;
+use documents::{Claim, Documents, OpenDocument};
 use render_queue::{Job, JobKind, RenderQueue, RenderResult};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::menu::{Menu, MenuItem, MenuItemKind};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+
+/// The home window's label: file list and inspector. Every other window is a
+/// document window (see [`documents`]).
+const HOME: &str = "main";
+
+/// Send an event to one window. If that fails there is no UI to tell.
+fn send(app: &AppHandle, window: &str, event: &str, payload: impl Serialize + Clone) {
+    if let Err(e) = app.emit_to(window, event, payload) {
+        eprintln!("could not send {event} to window {window}: {e}");
+    }
+}
+
+/// Tell the home window which documents are open and which are unsaved.
+fn announce_documents(app: &AppHandle) {
+    send(app, HOME, "documents", app.state::<Documents>().list());
+}
+
+/// A file was renamed: its window, if it is open, follows.
+fn follow_rename(app: &AppHandle, corpus: &Corpus, from: &str, to: &str) {
+    let Some(label) = app.state::<Documents>().rename(from, to) else { return };
+    let entry = corpus.entry(to);
+    if let Some(window) = app.get_webview_window(&label) {
+        if let Err(e) = window.set_title(entry.title()) {
+            eprintln!("could not retitle window {label}: {e}");
+        }
+    }
+    send(app, &label, "renamed", entry);
+    announce_documents(app);
+}
 
 /// The open corpus, if any.
 #[derive(Default)]
@@ -34,6 +66,9 @@ struct FileView {
     /// The file's current contents are not in the corpus repo's last commit
     /// (modified, untracked, or there is no repo yet).
     uncommitted: bool,
+    /// Last modified, in milliseconds since 1970 (0 if unknown), so the UI can
+    /// tell when contents changed.
+    modified: u64,
 }
 
 /// The corpus's files with their commit state, as `git status` reports it.
@@ -48,8 +83,13 @@ struct Listing {
 }
 
 /// Import any files with non-conforming names, then list the corpus.
-fn listing(corpus: &Corpus) -> Result<Listing, String> {
+fn listing(app: &AppHandle, corpus: &Corpus) -> Result<Listing, String> {
     let imports = corpus.import_strays().map_err(|e| e.to_string())?;
+    for step in &imports {
+        if let Some(to) = &step.to {
+            follow_rename(app, corpus, &step.from, to);
+        }
+    }
     // The marker (corpus settings) first, then the snippets.
     let mut entries = vec![corpus.marker_entry()];
     entries.extend(corpus.list().map_err(|e| e.to_string())?);
@@ -65,7 +105,12 @@ fn listing(corpus: &Corpus) -> Result<Listing, String> {
                 Some(None) => true, // no repo: nothing is committed
                 None => false,      // unknown; git_error says why
             };
-            FileView { entry, uncommitted }
+            let modified = std::fs::metadata(corpus.root().join(&entry.name))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis() as u64);
+            FileView { entry, uncommitted, modified }
         })
         .collect();
     Ok(Listing { files, git_error, imports })
@@ -83,12 +128,12 @@ struct CorpusView {
     commit_error: Option<String>,
 }
 
-fn view(corpus: &Corpus) -> Result<CorpusView, String> {
+fn view(app: &AppHandle, corpus: &Corpus) -> Result<CorpusView, String> {
     Ok(CorpusView {
         name: corpus.name(),
         root: corpus.root().display().to_string(),
         marker: MARKER,
-        listing: listing(corpus)?,
+        listing: listing(app, corpus)?,
         commit_error: None,
     })
 }
@@ -103,60 +148,83 @@ struct Startup {
 /// The corpus opened at startup (from the command line), if any.
 #[tauri::command]
 fn current_corpus(
+    app: AppHandle,
     current: State<'_, Current>,
     startup: State<'_, StartupError>,
 ) -> Result<Startup, String> {
-    let corpus = current.0.lock().unwrap().as_ref().map(view).transpose()?;
+    let corpus = current.0.lock().unwrap().clone();
+    let corpus = corpus.map(|c| view(&app, &c)).transpose()?;
     Ok(Startup { corpus, error: startup.0.clone() })
 }
 
-/// Pick a folder and open it as the corpus. A folder without the marker file
-/// is made into a corpus only if the user agrees. Returns `None` if cancelled.
+/// A folder picked to become the open corpus.
+#[derive(Serialize)]
+struct Picked {
+    dir: String,
+    /// It has no marker file yet, and the user agreed to create one.
+    create: bool,
+}
+
+/// Ask for a corpus folder. Changes nothing yet, so open documents can be
+/// closed before [`switch_corpus`]. Returns `None` if cancelled.
 #[tauri::command]
-async fn choose_corpus(
-    app: AppHandle,
-    current: State<'_, Current>,
-) -> Result<Option<CorpusView>, String> {
+async fn pick_corpus(app: AppHandle) -> Result<Option<Picked>, String> {
     let Some(picked) = app.dialog().file().set_title("Open corpus folder").blocking_pick_folder()
     else {
         return Ok(None);
     };
-    let dir = picked.into_path().map_err(|e| e.to_string())?;
-
-    let mut commit_error = None;
-    let corpus = match Corpus::open(&dir) {
-        Ok(p) => p,
-        Err(chartographer_corpus::Error::NotACorpus(_)) => {
-            let create = app
-                .dialog()
-                .message(format!(
-                    "{} is not a Chartographer corpus yet.\n\nCreate {MARKER} there to make it one?",
-                    dir.display()
-                ))
-                .title("Make this folder a corpus?")
-                .buttons(MessageDialogButtons::OkCancelCustom(
-                    "Make Corpus".into(),
-                    "Cancel".into(),
-                ))
-                .blocking_show();
-            if !create {
-                return Ok(None);
-            }
-            let corpus = Corpus::init(&dir).map_err(|e| e.to_string())?;
-            commit_error = corpus.commit_marker().err().map(|e| e.to_string());
-            corpus
-        }
+    let path = picked.into_path().map_err(|e| e.to_string())?;
+    let dir = path.to_str().ok_or("the folder's path is not valid UTF-8")?.to_owned();
+    let create = match Corpus::open(&path) {
+        Ok(_) => false,
+        Err(chartographer_corpus::Error::NotACorpus(_)) => true,
         Err(e) => return Err(e.to_string()),
     };
+    if create {
+        let agreed = app
+            .dialog()
+            .message(format!(
+                "{dir} is not a Chartographer corpus yet.\n\nCreate {MARKER} there to make it one?"
+            ))
+            .title("Make this folder a corpus?")
+            .buttons(MessageDialogButtons::OkCancelCustom("Make Corpus".into(), "Cancel".into()))
+            .blocking_show();
+        if !agreed {
+            return Ok(None);
+        }
+    }
+    Ok(Some(Picked { dir, create }))
+}
 
-    let v = CorpusView { commit_error, ..view(&corpus)? };
+/// Make a folder the open corpus. Refused while documents are open: their
+/// windows belong to the current corpus.
+#[tauri::command]
+fn switch_corpus(
+    app: AppHandle,
+    dir: String,
+    create: bool,
+    current: State<'_, Current>,
+    docs: State<'_, Documents>,
+) -> Result<CorpusView, String> {
+    if !docs.list().is_empty() {
+        return Err("documents are still open".into());
+    }
+    let mut commit_error = None;
+    let corpus = if create {
+        let corpus = Corpus::init(&dir).map_err(|e| e.to_string())?;
+        commit_error = corpus.commit_marker().err().map(|e| e.to_string());
+        corpus
+    } else {
+        Corpus::open(&dir).map_err(|e| e.to_string())?
+    };
+    let v = CorpusView { commit_error, ..view(&app, &corpus)? };
     *current.0.lock().unwrap() = Some(corpus);
-    Ok(Some(v))
+    Ok(v)
 }
 
 #[tauri::command]
-fn list_files(current: State<'_, Current>) -> Result<Listing, String> {
-    listing(&current.get()?)
+fn list_files(app: AppHandle, current: State<'_, Current>) -> Result<Listing, String> {
+    listing(&app, &current.get()?)
 }
 
 /// The result of committing a file. A failed commit never undoes the write:
@@ -195,22 +263,135 @@ fn create_file(kind: String, current: State<'_, Current>) -> Result<Created, Str
     Ok(Created { entry, outcome })
 }
 
+/// Show a file in its own window, or bring that window forward if it is
+/// already open. (Async: creating a window from a command that blocks the main
+/// thread deadlocks on Windows.)
 #[tauri::command]
-fn read_file(name: String, current: State<'_, Current>) -> Result<String, String> {
-    current.get()?.read(&name).map_err(|e| e.to_string())
+async fn open_document(
+    app: AppHandle,
+    name: String,
+    current: State<'_, Current>,
+    docs: State<'_, Documents>,
+) -> Result<(), String> {
+    let corpus = current.get()?;
+    // Fail here, in the home window, rather than open a window on nothing.
+    corpus.read(&name).map_err(|e| e.to_string())?;
+    let (label, n) = match docs.claim(&name) {
+        Claim::Existing(label) => {
+            if let Some(window) = app.get_webview_window(&label) {
+                window.unminimize().and_then(|()| window.set_focus()).map_err(|e| e.to_string())?;
+            }
+            return Ok(());
+        }
+        Claim::New(label, n) => (label, n),
+    };
+    let mut window = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("document.html".into()))
+        .title(corpus.entry(&name).title())
+        .inner_size(820.0, 520.0)
+        .min_inner_size(320.0, 240.0);
+    // Cascade from the home window so new windows do not cover each other.
+    if let Some(home) = app.get_webview_window(HOME) {
+        if let (Ok(at), Ok(scale)) = (home.outer_position(), home.scale_factor()) {
+            let at = at.to_logical::<f64>(scale);
+            let step = 40.0 + 28.0 * f64::from(n % 10);
+            window = window.position(at.x + step, at.y + step);
+        }
+    }
+    // Lets macOS group document windows into native tabs.
+    #[cfg(target_os = "macos")]
+    {
+        window = window.tabbing_identifier("chartographer-documents");
+    }
+    if let Err(e) = window.build() {
+        docs.remove(&label);
+        return Err(e.to_string());
+    }
+    announce_documents(&app);
+    Ok(())
 }
 
-/// Save a file, then stage and commit it. Commands without `async` run one at
-/// a time on the main thread, so saves and commits never interleave.
+/// The documents open now.
 #[tauri::command]
-fn write_file(
-    name: String,
+fn open_documents(docs: State<'_, Documents>) -> Vec<OpenDocument> {
+    docs.list()
+}
+
+/// Close every document window without asking. The home window has them save,
+/// and asks the user, first.
+#[tauri::command]
+fn close_documents(app: AppHandle, docs: State<'_, Documents>) -> Result<(), String> {
+    for d in docs.list() {
+        if let Some(window) = app.get_webview_window(&d.label) {
+            window.destroy().map_err(|e| format!("could not close {}: {e}", d.name))?;
+        }
+        docs.remove(&d.label);
+    }
+    announce_documents(&app);
+    Ok(())
+}
+
+/// The calling window's file and its contents on disk.
+#[derive(Serialize)]
+struct DocumentView {
+    #[serde(flatten)]
+    entry: Entry,
+    text: String,
+}
+
+fn own_name(window: &WebviewWindow, docs: &Documents) -> Result<String, String> {
+    docs.name_of(window.label()).ok_or_else(|| "this window has no document".to_owned())
+}
+
+#[tauri::command]
+fn read_document(
+    window: WebviewWindow,
+    current: State<'_, Current>,
+    docs: State<'_, Documents>,
+) -> Result<DocumentView, String> {
+    let name = own_name(&window, &docs)?;
+    let corpus = current.get()?;
+    let text = corpus.read(&name).map_err(|e| e.to_string())?;
+    Ok(DocumentView { entry: corpus.entry(&name), text })
+}
+
+/// Save the calling window's file, then stage and commit it. Commands without
+/// `async` run one at a time on the main thread, so saves, renames and commits
+/// never interleave.
+#[tauri::command]
+fn save_document(
+    app: AppHandle,
+    window: WebviewWindow,
     text: String,
     current: State<'_, Current>,
+    docs: State<'_, Documents>,
 ) -> Result<CommitOutcome, String> {
+    let name = own_name(&window, &docs)?;
     let corpus = current.get()?;
     corpus.write(&name, &text).map_err(|e| e.to_string())?;
-    Ok(commit(&corpus, &name, Change::Saved))
+    let outcome = commit(&corpus, &name, Change::Saved);
+    send(&app, HOME, "saved", name);
+    Ok(outcome)
+}
+
+/// Retry the commit of the calling window's last save.
+#[tauri::command]
+fn commit_document(
+    app: AppHandle,
+    window: WebviewWindow,
+    current: State<'_, Current>,
+    docs: State<'_, Documents>,
+) -> Result<CommitOutcome, String> {
+    let name = own_name(&window, &docs)?;
+    let outcome = commit(&current.get()?, &name, Change::Saved);
+    send(&app, HOME, "saved", name);
+    Ok(outcome)
+}
+
+/// Note whether the calling window has unsaved edits, for the home window.
+#[tauri::command]
+fn set_dirty(app: AppHandle, window: WebviewWindow, dirty: bool, docs: State<'_, Documents>) {
+    docs.set_dirty(window.label(), dirty);
+    announce_documents(&app);
 }
 
 /// Retry a commit that failed earlier. `change` is "created", "saved",
@@ -256,6 +437,7 @@ fn retry_commit(
 /// tag changes stay in separate commits.
 #[tauri::command]
 fn retag_file(
+    app: AppHandle,
     name: String,
     tags: Vec<String>,
     current: State<'_, Current>,
@@ -265,6 +447,7 @@ fn retag_file(
     let commit_error = if entry.name == name {
         None
     } else {
+        follow_rename(&app, &corpus, &name, &entry.name);
         corpus
             .commit_rename(
                 &name,
@@ -310,13 +493,34 @@ async fn render_preview(
 /// Queue a render. The result arrives later as a `render` event.
 #[tauri::command]
 fn request_render(
+    window: WebviewWindow,
     seq: u64,
     kind: JobKind,
     text: String,
     queue: State<'_, RenderQueue>,
     current: State<'_, Current>,
 ) {
-    queue.submit(Job { seq, kind, text, prelude: prelude(&current) });
+    queue.submit(window.label(), Job { seq, kind, text, prelude: prelude(&current) });
+}
+
+/// The standard menu, with Quit going through the home window's close so that
+/// documents are saved and the user is asked. (The stock item ends the process
+/// without closing any window.)
+fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let menu = Menu::default(app)?;
+    for item in menu.items()? {
+        let Some(submenu) = item.as_submenu() else { continue };
+        for (i, item) in submenu.items()?.iter().enumerate() {
+            let MenuItemKind::Predefined(p) = item else { continue };
+            let text = p.text()?.replace('&', "");
+            if text.starts_with("Quit") || text.starts_with("Exit") {
+                submenu.remove_at(i)?;
+                submenu.insert(&MenuItem::with_id(app, "quit", text, true, Some("CmdOrCtrl+Q"))?, i)?;
+                break;
+            }
+        }
+    }
+    Ok(menu)
 }
 
 fn main() {
@@ -334,26 +538,54 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(Current(Mutex::new(initial)))
         .manage(StartupError(startup_error))
+        .manage(Documents::default())
+        .menu(menu)
+        .on_menu_event(|app, event| {
+            if event.id() != "quit" {
+                return;
+            }
+            match app.get_webview_window(HOME) {
+                // Forward first: it may have to ask something.
+                Some(home) => {
+                    let closing = home.unminimize().and_then(|()| home.set_focus()).and_then(|()| home.close());
+                    if let Err(e) = closing {
+                        eprintln!("could not close the home window: {e}");
+                    }
+                }
+                None => app.exit(0),
+            }
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::Destroyed = event {
+                let app = window.app_handle();
+                if app.state::<Documents>().remove(window.label()) {
+                    announce_documents(app);
+                }
+            }
+        })
         .setup(|app| {
             let handle = app.handle().clone();
             let renderer = Arc::new(Renderer::new());
             app.manage(Arc::clone(&renderer));
-            let queue = RenderQueue::start(renderer, move |result| {
-                // If the event cannot reach the window there is no UI to tell.
-                if let Err(e) = handle.emit("render", result) {
-                    eprintln!("could not deliver a render result: {e}");
-                }
+            let queue = RenderQueue::start(renderer, move |window, result| {
+                send(&handle, window, "render", result);
             });
             app.manage(queue);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             current_corpus,
-            choose_corpus,
+            pick_corpus,
+            switch_corpus,
             list_files,
             create_file,
-            read_file,
-            write_file,
+            open_document,
+            open_documents,
+            close_documents,
+            read_document,
+            save_document,
+            commit_document,
+            set_dirty,
             retry_commit,
             retag_file,
             peek_file,

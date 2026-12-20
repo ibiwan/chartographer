@@ -1,90 +1,32 @@
-// Layout: a permanent file list on the left; on the right, a tab bar over
-// either an editor tab (source | rendered) or, when no tab is selected, the
-// inspector for the selected file.
+// The home window: the corpus's files on the left, details of the selected
+// file on the right. Single-click a file to inspect it; double-click to open
+// it in a window of its own (document.js).
 //
-// Single-click a file: inspect it. Double-click: open it in a tab.
-//
-// Each tab keeps its own buffer. Edits are saved when switching or closing a
-// tab, on Cmd/Ctrl+S, and after 30 seconds without edits; every save commits
-// to the corpus repo. Nothing unsaved is ever discarded without asking.
+// Closing this window closes the corpus: every document window saves and
+// closes with it.
 
-const { invoke } = window.__TAURI__.core;
-const { listen } = window.__TAURI__.event;
-const { getCurrentWindow } = window.__TAURI__.window;
-
-const $ = (id) => document.getElementById(id);
 const corpusName = $("corpus-name");
 const fileList = $("file-list");
 const newFormula = $("new-formula");
 const newDocument = $("new-document");
-const tabBar = $("tab-bar");
-const frames = $("frames");
 const inspector = $("inspector");
-const editorTemplate = $("editor-frame");
-const message = $("message");
-const problemsView = $("problems");
-const saveState = $("save-state");
 
-const IDLE_SAVE_MS = 30_000;
 const PREVIEW_LINES = 20;
+const SAVE_TIMEOUT_MS = 10_000;
 const EXT = { formula: "typ", document: "md", text: "txt" };
-// Kinds edited as plain text, with no rendered pane.
-const PLAIN = new Set(["text", "settings"]);
-const PLACEHOLDER = {
-  formula: "Typst math, e.g.  integral_0^1 x^2 dif x = 1/3",
-  document: "Markdown",
-  text: "Plain text",
-  settings: "[math]\nprelude = '''\n#let up = $smile #h(-.75em) arrow.t$\n'''",
-};
 
 let files = [];            // listing from the backend (with commit state)
 let tagStats = null;       // tag frequencies across the corpus
 let selected = null;       // name of the highlighted file
-const tabs = [];           // open editor tabs, in tab-bar order
-let active = null;         // the visible tab, or null for the inspector
-// Commits the app attempted that failed: name -> "created" | "saved" |
-// "corpus", or for a rename { change: "tags" | "imported", from }.
-// Retried on every save; a failed commit never blocks editing.
+let documents = [];        // open document windows: { label, name, dirty }
+// Commits made from this window that failed: name -> "created" | "corpus", or
+// for a rename { change: "tags" | "moved" | "imported", from }. Retried
+// whenever the files are listed. (Documents retry their own saves.)
 const failedCommits = new Map();
 // Renames this session (old name -> new), so queued tag edits find their file.
 const renames = new Map();
 let tagOps = Promise.resolve();
-let idleTimer = null;
-let saving = Promise.resolve();
-let renderSeq = 0;         // last render requested (any tab)
-const pendingRenders = new Map(); // seq -> { tab, text }
 let inspectSeq = 0;        // latest inspector refresh; older ones give up
-
-// ================================================================ status bar
-
-// The message slot holds one-off notes. Each has a source, so that clearing
-// one kind (a successful render clears render errors) never hides another.
-let messageSource = "";
-
-function setMessage(text, isError = false, source = "info") {
-  message.textContent = text;
-  message.title = text;
-  message.classList.toggle("error", isError);
-  messageSource = text ? source : "";
-}
-
-function clearMessage(...sources) {
-  if (sources.includes(messageSource)) setMessage("");
-}
-
-// Ongoing problems, keyed by what they are about. Each stays visible until
-// the condition is gone (a later save, commit or git call succeeds).
-const problems = new Map();
-
-function setProblem(key, text) {
-  if (text) problems.set(key, text);
-  else problems.delete(key);
-  const all = [...problems.values()];
-  problemsView.hidden = all.length === 0;
-  problemsView.textContent =
-    all.length > 1 ? `${all.at(-1)} (+${all.length - 1} more)` : all[0] ?? "";
-  problemsView.title = all.join("\n");
-}
 
 function clearProblems() {
   for (const key of [...problems.keys()]) setProblem(key, null);
@@ -92,11 +34,9 @@ function clearProblems() {
 
 // ================================================================ marks
 
-const tabFor = (name) => tabs.find((t) => t.name === name);
-const isDirty = (tab) => tab.editor.value !== tab.savedText;
-const dirtyTabs = () => tabs.filter(isDirty);
+const documentFor = (name) => documents.find((d) => d.name === name);
 
-// • unsaved: edits exist only in memory (in a tab).
+// • unsaved: edits exist only in memory (in the file's window).
 // ◦ uncommitted: the file on disk is not in the corpus repo's last commit
 //   (per git status, so edits made outside the app count too).
 const MARKS = {
@@ -105,8 +45,7 @@ const MARKS = {
 };
 
 function markFor(name) {
-  const tab = tabFor(name);
-  if (tab && isDirty(tab)) return "unsaved";
+  if (documentFor(name)?.dirty) return "unsaved";
   if (files.find((f) => f.name === name)?.uncommitted) return "uncommitted";
   return "";
 }
@@ -130,17 +69,89 @@ function updateStatus() {
   for (const li of fileList.children) {
     if (!li.dataset.name) continue;
     li.classList.toggle("selected", li.dataset.name === selected);
-    li.classList.toggle("open", tabFor(li.dataset.name) != null);
+    li.classList.toggle("open", documentFor(li.dataset.name) != null);
     applyMark(li, li.dataset.name);
   }
-  for (const tab of tabs) {
-    applyMark(tab.tabEl, tab.name);
-    tab.tabEl.classList.toggle("active", tab === active);
-    tab.tabEl.setAttribute("aria-selected", String(tab === active));
-  }
-  const others = dirtyTabs().filter((t) => t !== active).length;
-  const parts = [active && (isDirty(active) ? "Edited" : "Saved"), others && `${others} other unsaved`];
+  const unsaved = documents.filter((d) => d.dirty).length;
+  const parts = [documents.length && `${documents.length} open`, unsaved && `${unsaved} unsaved`];
   saveState.textContent = parts.filter(Boolean).join(" · ");
+}
+
+// The inspector's commit line, kept current without redrawing the rest.
+function updateInspectorState() {
+  const el = inspector.querySelector(".state");
+  if (!el || !selected) return;
+  const mark = markFor(selected);
+  el.textContent =
+    mark === "unsaved" ? "• Unsaved changes in its window"
+    : mark === "uncommitted" ? "◦ Saved, but not committed"
+    : problems.has("git") ? "Commit state unknown"
+    : "Committed";
+}
+
+on("documents", (open) => {
+  documents = open;
+  updateStatus();
+  updateInspectorState();
+});
+
+// ================================================================ document windows
+
+async function openDocument(entry) {
+  if (entry.kind === "other") {
+    setMessage(`${entry.name}: only .typ, .md and .txt files can be opened`, true);
+    return;
+  }
+  try {
+    await invoke("open_document", { name: entry.name });
+    clearMessage("info");
+  } catch (e) {
+    setMessage(`Opening ${entry.name}: ${e}`, true);
+  }
+}
+
+let saveToken = 0;
+const saveWaiters = new Map(); // token -> resolve
+on("save-done", ({ token, ok }) => saveWaiters.get(token)?.(ok));
+
+// Have a document window save. Resolves to whether its edits are on disk; no
+// answer in time counts as not.
+async function saveDocument(doc) {
+  const token = ++saveToken;
+  let timer;
+  const answer = new Promise((resolve) => {
+    saveWaiters.set(token, resolve);
+    timer = setTimeout(() => resolve(false), SAVE_TIMEOUT_MS);
+  });
+  try {
+    await emitTo(doc.label, "save-now", token);
+    return await answer;
+  } catch (e) {
+    setMessage(`Saving ${doc.name}: ${e}`, true);
+    return false;
+  } finally {
+    clearTimeout(timer);
+    saveWaiters.delete(token);
+  }
+}
+
+// Close every document, asking first if any are open and again if any cannot
+// be saved. Resolves to false if the user cancelled.
+async function closeDocuments(title, action) {
+  documents = await invoke("open_documents");
+  const n = documents.length;
+  if (n === 0) return true;
+  const these = n === 1 ? "the open document" : `the ${n} open documents`;
+  if (!(await confirmAction(`This also saves and closes ${these}.`, title, action))) return false;
+  const open = await invoke("open_documents"); // some may have closed meanwhile
+  const saved = await Promise.all(open.map(saveDocument));
+  const failed = open.filter((_, i) => !saved[i]).map((d) => d.name);
+  if (failed.length > 0) {
+    const lose = `Could not save:\n${failed.join("\n")}\n\nContinue anyway and lose those changes?`;
+    if (!(await confirmAction(lose, "Unsaved changes", `${action} Anyway`))) return false;
+  }
+  await invoke("close_documents");
+  return true;
 }
 
 // ================================================================ corpus
@@ -157,11 +168,22 @@ function noteCommit(name, change, commitError) {
 
 function noteListing(listing) {
   setProblem("git", listing.gitError && `Commit state unknown: ${listing.gitError}`);
-  const before = JSON.stringify(files.find((f) => f.name === selected));
+  // The math prelude may have changed: every formula on screen depends on it.
+  const settings = (list) => list.find((f) => f.kind === "settings")?.modified;
+  const preludeChanged = files.length > 0 && settings(files) !== settings(listing.files);
+  const before = preludeChanged ? null : JSON.stringify(files.find((f) => f.name === selected));
   noteImports(listing.imports ?? []);
   setFiles(listing.files);
   const after = JSON.stringify(files.find((f) => f.name === selected));
-  if (!active && before !== after) renderInspector(selected);
+  // Never redraw under a tag being typed; finishing that edit redraws.
+  const typing = inspector.querySelector(".tag-input:not(:disabled)");
+  if (before !== after && !typing) renderInspector(selected);
+  else updateInspectorState();
+  if (preludeChanged) {
+    for (const d of documents) {
+      emitTo(d.label, "prelude-changed").catch((e) => setMessage(`Updating ${d.name}: ${e}`, true));
+    }
+  }
 }
 
 // Whenever the backend lists the corpus, files with non-conforming names are
@@ -186,22 +208,14 @@ function noteImports(steps) {
 }
 
 // A file was renamed (tags edited, or imported): everything that refers to
-// it by name follows.
-const renamedTabs = new Set();
-
+// it by name here follows. (The backend tells its window.)
 function followRename(from, to) {
   renames.set(from, to);
+  renames.delete(to); // a current name again, if it was ever an old one
   if (selected === from) selected = to;
-  const tab = tabFor(from);
-  if (tab) {
-    tab.name = to;
-    tab.tabEl.title = to;
-    renamedTabs.add(tab); // relabelled once the new listing is in
-  }
   const pending = failedCommits.get(from);
   failedCommits.delete(from);
   setProblem(`commit:${from}`, null);
-  setProblem(`save:${from}`, null);
   // An earlier rename that never got committed: its old name is the one git knows.
   return typeof pending === "object" ? pending.from : null;
 }
@@ -215,41 +229,48 @@ function currentName(name) {
   return name;
 }
 
-async function confirmDiscard(action, count) {
-  const n = count ?? dirtyTabs().length;
-  return window.__TAURI__.dialog.ask(
-    `${n} file${n === 1 ? "" : "s"} could not be saved. ${action} anyway and lose the unsaved changes?`,
-    { title: "Unsaved changes", kind: "warning", okLabel: `${action} Anyway`, cancelLabel: "Cancel" },
-  );
-}
-
 function showCorpus(corpus) {
   if (!corpus) return;
   corpusName.textContent = corpus.name;
   corpusName.title = corpus.root;
   corpusName.classList.remove("muted");
   newFormula.disabled = newDocument.disabled = false;
-  for (const tab of [...tabs]) removeTab(tab);
   failedCommits.clear();
+  renames.clear();
   clearProblems();
   selected = null;
   files = [];
   noteListing(corpus);
-  showInspector(null);
+  inspect(null);
   if (corpus.commitError) noteCommit(corpus.marker, "corpus", corpus.commitError);
 }
 
 async function openCorpus() {
-  if (!(await save()) && !(await confirmDiscard("Switch Corpus"))) return;
   try {
-    showCorpus(await invoke("choose_corpus"));
+    const picked = await invoke("pick_corpus");
+    if (!picked) return;
+    if (!(await closeDocuments("Switch corpus?", "Switch"))) return;
+    showCorpus(await invoke("switch_corpus", picked));
   } catch (e) {
     setMessage(`Opening a corpus: ${e}`, true);
   }
 }
 
+async function retryCommits() {
+  for (const [name, change] of [...failedCommits]) {
+    try {
+      const { change: kind, from } = typeof change === "object" ? change : { change };
+      const { commitError } = await invoke("retry_commit", { name, change: kind, from: from ?? null });
+      noteCommit(name, change, commitError);
+    } catch (e) {
+      setProblem(`commit:${name}`, `Retrying the commit of ${name}: ${e}`);
+    }
+  }
+}
+
 async function refreshFiles() {
   if (newFormula.disabled) return; // no corpus
+  await retryCommits();
   try {
     noteListing(await invoke("list_files"));
     setProblem("list", null);
@@ -308,6 +329,8 @@ function typeLabel(entry) {
 // ================================================================ file list
 
 function setFiles(entries) {
+  // Leave identical rows alone, so a refresh cannot swallow a click.
+  if (files.length > 0 && JSON.stringify(entries) === JSON.stringify(files)) return updateStatus();
   files = entries;
   tagStats = computeTagStats(files);
   fileList.replaceChildren();
@@ -319,8 +342,6 @@ function setFiles(entries) {
     return;
   }
   for (const entry of files) fileList.append(fileRow(entry));
-  for (const tab of renamedTabs) relabelAfterRename(tab);
-  renamedTabs.clear();
   updateStatus();
 }
 
@@ -366,8 +387,7 @@ function fileRow(entry) {
 const rowName = (e) => e.target.closest("li[data-name]")?.dataset.name;
 const entryFor = (name) => files.find((f) => f.name === name);
 
-// Clicking a file inspects it; clicking empty space deselects everything
-// (no file, no tab). Open tabs stay open.
+// Clicking a file inspects it; clicking empty space deselects.
 fileList.addEventListener("click", (e) => {
   const name = rowName(e);
   if (name) inspect(name);
@@ -376,7 +396,7 @@ fileList.addEventListener("click", (e) => {
 
 fileList.addEventListener("dblclick", (e) => {
   const entry = entryFor(rowName(e));
-  if (entry) openTab(entry);
+  if (entry) openDocument(entry);
 });
 
 // Arrow keys move the selection (and the inspector follows); Enter opens.
@@ -392,7 +412,7 @@ fileList.addEventListener("keydown", (e) => {
   } else if (e.key === "Enter" && selected) {
     e.preventDefault();
     const entry = entryFor(selected);
-    if (entry) openTab(entry);
+    if (entry) openDocument(entry);
   }
 });
 
@@ -401,7 +421,8 @@ async function createFile(kind) {
     const { entry, commitError } = await invoke("create_file", { kind });
     noteCommit(entry.name, "created", commitError);
     await refreshFiles();
-    await openTab(entry);
+    inspect(entry.name);
+    await openDocument(entry);
   } catch (e) {
     setMessage(`Creating a ${kind}: ${e}`, true);
   }
@@ -411,15 +432,6 @@ async function createFile(kind) {
 
 function inspect(name) {
   selected = name;
-  showInspector(name);
-}
-
-// Show the inspector (no tab selected). Leaving a tab is a save boundary.
-function showInspector(name) {
-  if (active) save();
-  active = null;
-  for (const frame of frames.children) frame.classList.toggle("active", frame === inspector);
-  clearMessage("render");
   updateStatus();
   renderInspector(name);
 }
@@ -434,7 +446,7 @@ async function renderInspector(name) {
     empty.className = "empty";
     empty.textContent = name
       ? `${name} is no longer in the corpus.`
-      : "Select a file to see its details. Double-click to edit it.";
+      : "Select a file to see its details. Double-click to open it.";
     view.append(empty);
     inspector.replaceChildren(view);
     return;
@@ -483,12 +495,6 @@ async function renderInspector(name) {
 
   const state = document.createElement("div");
   state.className = "state";
-  const mark = markFor(entry.name);
-  state.textContent =
-    mark === "unsaved" ? "• Unsaved changes (open in a tab)"
-    : mark === "uncommitted" ? "◦ Saved, but not committed"
-    : problems.has("git") ? "Commit state unknown"
-    : "Committed";
   view.append(state);
 
   const renderable = entry.kind === "formula" || entry.kind === "document";
@@ -503,26 +509,20 @@ async function renderInspector(name) {
   view.append(contentSlot);
 
   inspector.replaceChildren(view);
+  updateInspectorState();
 
-  // Contents: the open tab's buffer if there is one, else the start of the file.
-  let text = null;
-  let truncated = false;
-  let size = 0;
-  const tab = tabFor(name);
-  if (tab) {
-    text = tab.editor.value;
-  } else {
-    try {
-      const peek = await invoke("peek_file", { name });
-      if (my !== inspectSeq) return;
-      ({ text, truncated, size } = peek);
-    } catch (e) {
-      if (my !== inspectSeq) return;
-      contentSlot.append(note(`Could not read the file: ${e}`, true));
-      renderSlot?.append(note("Not rendered: the file could not be read.", true));
-      return;
-    }
+  // Contents: the start of the file on disk.
+  let peek;
+  try {
+    peek = await invoke("peek_file", { name });
+  } catch (e) {
+    if (my !== inspectSeq) return;
+    contentSlot.append(note(`Could not read the file: ${e}`, true));
+    renderSlot?.append(note("Not rendered: the file could not be read.", true));
+    return;
   }
+  if (my !== inspectSeq) return;
+  const { text, truncated, size } = peek;
 
   // Content preview: the first lines, with a note when cut.
   if (text == null) {
@@ -671,12 +671,13 @@ function flash(el) {
   el.classList.add("flash");
 }
 
-// Change a file's tags: save its contents first (their own commit), then
+// Change a file's tags: if it is open, save it first (its own commit), then
 // rename and commit the rename. Edits run one after another, each on the
 // file's latest name and tags.
 function editTags(name, change) {
   tagOps = tagOps.then(async () => {
-    await save();
+    const doc = documentFor(currentName(name));
+    if (doc) await saveDocument(doc);
     const current = currentName(name);
     const entry = entryFor(current);
     if (!entry?.parsed) return;
@@ -694,7 +695,7 @@ function editTags(name, change) {
     }
     await refreshFiles();
     // A rename re-renders the inspector by itself; otherwise restore it.
-    if (!renamed && !active) renderInspector(selected);
+    if (!renamed) renderInspector(selected);
   });
   return tagOps;
 }
@@ -755,315 +756,22 @@ function showFitted(slot, result) {
   }
 }
 
-// ================================================================ tabs
-
-async function openTab(entry) {
-  if (entry.kind === "other") {
-    setMessage(`${entry.name}: only .typ, .md and .txt files can be opened`, true);
-    return;
-  }
-  const existing = tabFor(entry.name);
-  if (existing) return activateTab(existing);
-  let text;
-  try {
-    text = await invoke("read_file", { name: entry.name });
-  } catch (e) {
-    setMessage(`Opening ${entry.name}: ${e}`, true);
-    return;
-  }
-  if (tabFor(entry.name)) return activateTab(tabFor(entry.name)); // opened meanwhile
-  activateTab(createTab(entry, text));
-}
-
-function createTab(entry, text) {
-  const frame = editorTemplate.content.firstElementChild.cloneNode(true);
-  const tab = {
-    name: entry.name,
-    kind: entry.kind,
-    frame,
-    editor: frame.querySelector(".editor"),
-    preview: frame.querySelector(".preview"),
-    formula: frame.querySelector(".formula"),
-    formulaDark: frame.querySelector(".formula source"),
-    formulaLight: frame.querySelector(".formula img"),
-    docView: frame.querySelector(".document"),
-    savedText: text,
-    shownSeq: 0,          // last render applied to this tab
-    renderedText: null,   // the text that render was made from
-    renderError: "",
-    tabEl: null,
-  };
-  tab.editor.value = text;
-  tab.editor.placeholder = PLACEHOLDER[entry.kind];
-  frame.classList.toggle("joined", PLAIN.has(entry.kind));
-  tab.editor.addEventListener("input", () => onEdit(tab));
-
-  const el = document.createElement("div");
-  el.className = "tab";
-  el.setAttribute("role", "tab");
-  el.title = entry.name;
-  const label = document.createElement("span");
-  tab.labelEl = label;
-  const close = document.createElement("button");
-  close.className = "close";
-  close.type = "button";
-  close.title = "Close tab";
-  close.textContent = "×";
-  el.append(newMark(), label, close);
-  el.addEventListener("click", (e) => {
-    if (e.target === close) closeTab(tab);
-    else activateTab(tab);
-  });
-  el.addEventListener("auxclick", (e) => {
-    if (e.button === 1) closeTab(tab); // middle-click closes
-  });
-  tab.tabEl = el;
-
-  tabs.push(tab);
-  tabBar.append(el);
-  frames.append(frame);
-  tab.labelTag = chooseLabelTag(tab);
-  showTabLabel(tab);
-  return tab;
-}
-
-// A tab is labelled with the tag that best tells it apart from the other open
-// tabs: one none of them has, the rarest in the corpus. Without one, the id.
-// The label is chosen when the tab opens and then kept, unless that tag is
-// edited away.
-const tagsOf = (name) => (entryFor(name)?.parsed?.tags ?? []).map(tagText);
-
-function chooseLabelTag(tab) {
-  const entry = entryFor(tab.name);
-  if (!entry?.parsed) return null;
-  const others = new Set(tabs.filter((t) => t !== tab).flatMap((t) => tagsOf(t.name)));
-  const unique = sortedTags(entry.parsed.tags).map(tagText).filter((t) => !others.has(t));
-  const uses = (t) => tagStats.values.get(t) ?? 0;
-  // Ties keep display order (most widely used key first).
-  return unique.reduce((best, t) => (best == null || uses(t) < uses(best) ? t : best), null);
-}
-
-function showTabLabel(tab) {
-  const entry = entryFor(tab.name);
-  const label = tab.labelEl;
-  label.textContent = tab.labelTag ?? entry?.parsed?.id ?? tab.name;
-  label.className = !tab.labelTag && entry?.parsed ? "label id" : "label";
-}
-
-function relabelAfterRename(tab) {
-  if (tab.labelTag == null || !tagsOf(tab.name).includes(tab.labelTag)) {
-    tab.labelTag = chooseLabelTag(tab);
-  }
-  showTabLabel(tab);
-}
-
-// Switching tabs is a save boundary for the tab being left.
-function activateTab(tab) {
-  if (active && active !== tab) save();
-  active = tab;
-  selected = tab.name;
-  for (const frame of frames.children) frame.classList.toggle("active", frame === tab.frame);
-  tab.tabEl.scrollIntoView({ block: "nearest", inline: "nearest" });
-  updateStatus();
-  fileList.querySelector("li.selected")?.scrollIntoView({ block: "nearest" });
-  if (tab.renderError) setMessage(tab.renderError, true, "render");
-  else clearMessage("render", "info");
-  // A render may have been dropped while another tab was busy.
-  if (tab.renderedText !== tab.editor.value) requestRender(tab);
-  tab.editor.focus();
-}
-
-function removeTab(tab) {
-  const i = tabs.indexOf(tab);
-  if (i < 0) return;
-  tabs.splice(i, 1);
-  tab.tabEl.remove();
-  tab.frame.remove();
-  return i;
-}
-
-async function closeTab(tab) {
-  await save();
-  if (isDirty(tab) && !(await confirmDiscard("Close Tab", 1))) return;
-  const i = removeTab(tab);
-  if (i == null) return;
-  if (active === tab) {
-    active = null;
-    const next = tabs[i] ?? tabs[i - 1];
-    if (next) activateTab(next);
-    else showInspector(selected);
-  }
-  updateStatus();
-}
-
-function onEdit(tab) {
-  updateStatus();
-  requestRender(tab);
-  clearTimeout(idleTimer);
-  idleTimer = setTimeout(save, IDLE_SAVE_MS);
-}
-
-// ================================================================ saving
-
-// Saves every tab with unsaved edits and retries failed commits. Saves are
-// serialized: each waits for the previous one. Resolves to false if anything
-// is still unsaved; nothing is ever discarded here.
-function save() {
-  saving = saving.then(async () => {
-    clearTimeout(idleTimer);
-    let ok = true;
-    const dirty = dirtyTabs();
-    const touched = dirty.length > 0 || failedCommits.size > 0;
-    for (const tab of dirty) {
-      const text = tab.editor.value;
-      if (await write(tab.name, text)) {
-        tab.savedText = text;
-        if (tab.kind === "settings") settingsChanged();
-      }
-      else ok = false;
-    }
-    for (const [name, change] of [...failedCommits]) {
-      try {
-        const { change: kind, from } = typeof change === "object" ? change : { change };
-        const { commitError } = await invoke("retry_commit", { name, change: kind, from: from ?? null });
-        noteCommit(name, change, commitError);
-      } catch (e) {
-        setProblem(`commit:${name}`, `Retrying the commit of ${name}: ${e}`);
-      }
-    }
-    if (touched) await refreshFiles(); // picks up the new commit state
-    updateStatus();
-    return ok;
-  });
-  return saving;
-}
-
-// The math prelude may have changed: re-render what is showing, and let
-// other tabs re-render when next shown.
-function settingsChanged() {
-  for (const tab of tabs) tab.renderedText = null;
-  if (active) requestRender(active);
-  else if (selected) renderInspector(selected);
-}
-
-async function write(name, text) {
-  try {
-    const { commitError } = await invoke("write_file", { name, text });
-    setProblem(`save:${name}`, null);
-    // A file saved now commits as "saved", replacing any earlier failure.
-    noteCommit(name, "saved", commitError);
-    return true;
-  } catch (e) {
-    setProblem(`save:${name}`, `Could not save ${name} (kept in its tab): ${e}`);
-    return false;
-  }
-}
-
-// Shortcuts use Cmd on macOS and Ctrl on Windows and Linux.
-//   Mod+S        save
-//   Mod+Shift+T  close the current tab
-//   Mod+Shift+[  previous tab, Mod+Shift+]  next tab (wrapping around)
-const IS_MAC = /Mac/.test(navigator.platform || navigator.userAgent);
-
-document.addEventListener("keydown", (e) => {
-  const mod = IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
-  if (!mod || e.altKey) return;
-  const key = e.key.toLowerCase();
-  if (!e.shiftKey && key === "s") {
-    e.preventDefault();
-    save();
-  } else if (e.shiftKey && key === "t") {
-    e.preventDefault();
-    if (active) closeTab(active);
-  } else if (e.shiftKey && (e.code === "BracketLeft" || e.code === "BracketRight")) {
-    // By key position: with Shift held, e.key is "{" or "}" on many layouts.
-    e.preventDefault();
-    cycleTab(e.code === "BracketRight" ? 1 : -1);
-  }
-});
-
-// Move to the next (1) or previous (-1) tab, wrapping. From the inspector,
-// next goes to the first tab and previous to the last.
-function cycleTab(step) {
-  if (tabs.length === 0) return;
-  const i = tabs.indexOf(active);
-  const next = i < 0 ? (step > 0 ? 0 : tabs.length - 1) : (i + step + tabs.length) % tabs.length;
-  if (tabs[next] !== active) activateTab(tabs[next]);
-}
-
-// ================================================================ rendering
-
-const svgUrl = (svg) => "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
-
-function requestRender(tab) {
-  if (PLAIN.has(tab.kind)) return;
-  renderSeq += 1;
-  pendingRenders.set(renderSeq, { tab, text: tab.editor.value });
-  invoke("request_render", { seq: renderSeq, kind: tab.kind, text: tab.editor.value })
-    .catch((e) => setMessage(`Requesting a render: ${e}`, true, "render"));
-}
-
-listen("render", ({ payload }) => {
-  const { seq } = payload;
-  const req = pendingRenders.get(seq);
-  // Results arrive in order; anything older was replaced and never will.
-  for (const s of pendingRenders.keys()) if (s <= seq) pendingRenders.delete(s);
-  if (!req || !tabs.includes(req.tab)) return;
-  const tab = req.tab;
-  if (seq <= tab.shownSeq) return;
-  tab.shownSeq = seq;
-  tab.renderedText = req.text;
-
-  if (payload.kind === "formula") {
-    tab.formulaDark.srcset = svgUrl(payload.dark);
-    tab.formulaLight.src = svgUrl(payload.light);
-    tab.formula.hidden = false;
-    tab.preview.classList.remove("stale");
-    tab.renderError = "";
-  } else if (payload.kind === "document") {
-    tab.docView.innerHTML = payload.html; // backend escapes raw HTML in Markdown
-    tab.docView.hidden = false;
-    tab.renderError = "";
-  } else {
-    // Keep the last good rendering, dimmed, and say what went wrong.
-    tab.preview.classList.add("stale");
-    tab.renderError = payload.errors[0]?.message ?? "render failed";
-  }
-  if (tab === active) {
-    if (tab.renderError) setMessage(tab.renderError, true, "render");
-    else clearMessage("render");
-  }
-}).catch((e) => setProblem("listen", `Rendered results cannot arrive: ${e}`));
-
 // ================================================================ wiring
 
 $("open-corpus").addEventListener("click", openCorpus);
 newFormula.addEventListener("click", () => createFile("formula"));
 newDocument.addEventListener("click", () => createFile("document"));
 
-// Pick up files added, renamed or committed outside the app, and edits to
-// the math prelude in chartographer.toml (re-render what is showing).
-window.addEventListener("focus", () => {
-  refreshFiles();
-  if (active) requestRender(active);
-  else if (selected) renderInspector(selected);
+// Pick up files added, renamed, edited or committed outside the app, and
+// saves made in document windows.
+onFocusChange((focused) => {
+  if (focused) refreshFiles();
 });
+on("saved", refreshFiles);
 
-getCurrentWindow()
-  .onCloseRequested(async (event) => {
-    if (!(await save()) && !(await confirmDiscard("Close"))) event.preventDefault();
-  })
-  .catch((e) => setProblem("close", `Closing the window will not save first: ${e}`));
+onClose(() => closeDocuments("Close this corpus?", "Close All"));
 
-// Anything unexpected: show it rather than fail silently.
-window.addEventListener("error", (e) => {
-  setMessage(`Unexpected error: ${e.message}`, true, "unexpected");
-});
-window.addEventListener("unhandledrejection", (e) => {
-  setMessage(`Unexpected error: ${e.reason}`, true, "unexpected");
-});
-
-showInspector(null);
+inspect(null);
 invoke("current_corpus")
   .then(({ corpus, error }) => {
     showCorpus(corpus);

@@ -1,10 +1,12 @@
 //! Latest-only render queue.
 //!
-//! At most one request waits at a time: a new request replaces whatever was
-//! still waiting. One worker thread takes the waiting request, renders it, and
-//! reports the result, tagged with the request's sequence number so the UI can
+//! At most one request waits per window: a new request replaces whatever that
+//! window still had waiting, and never another window's. One worker thread
+//! takes the waiting requests in turn, renders them, and reports each result
+//! for its window, tagged with the request's sequence number so the window can
 //! ignore results older than the one it already shows.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
@@ -46,7 +48,8 @@ pub struct ErrorInfo {
 
 #[derive(Default)]
 struct Slot {
-    waiting: Option<Job>,
+    /// Window label and its waiting job, in turn order.
+    waiting: VecDeque<(String, Job)>,
 }
 
 #[derive(Clone)]
@@ -56,32 +59,41 @@ pub struct RenderQueue {
 
 impl RenderQueue {
     /// Start the worker thread. `deliver` is called on the worker thread with
-    /// each finished result.
-    pub fn start(renderer: Arc<Renderer>, deliver: impl Fn(RenderResult) + Send + 'static) -> Self {
+    /// each finished result and the label of the window that asked for it.
+    pub fn start(
+        renderer: Arc<Renderer>,
+        deliver: impl Fn(&str, RenderResult) + Send + 'static,
+    ) -> Self {
         let queue = Self { inner: Arc::new((Mutex::new(Slot::default()), Condvar::new())) };
         let worker = queue.clone();
         thread::Builder::new()
             .name("render".into())
             .spawn(move || {
                 loop {
-                    deliver(render_safely(&renderer, worker.take()));
+                    let (window, job) = worker.take();
+                    deliver(&window, render_safely(&renderer, job));
                 }
             })
             .expect("spawn render thread");
         queue
     }
 
-    /// Queue a render, dropping any request that is still waiting.
-    pub fn submit(&self, job: Job) {
+    /// Queue a render for a window, replacing any request it still has
+    /// waiting (the new one keeps that place in the queue).
+    pub fn submit(&self, window: &str, job: Job) {
         let (lock, cvar) = &*self.inner;
-        lock.lock().unwrap().waiting = Some(job);
+        let mut slot = lock.lock().unwrap();
+        match slot.waiting.iter_mut().find(|(w, _)| w == window) {
+            Some((_, waiting)) => *waiting = job,
+            None => slot.waiting.push_back((window.to_owned(), job)),
+        }
         cvar.notify_one();
     }
 
-    fn take(&self) -> Job {
+    fn take(&self) -> (String, Job) {
         let (lock, cvar) = &*self.inner;
-        let mut slot = cvar.wait_while(lock.lock().unwrap(), |s| s.waiting.is_none()).unwrap();
-        slot.waiting.take().unwrap()
+        let mut slot = cvar.wait_while(lock.lock().unwrap(), |s| s.waiting.is_empty()).unwrap();
+        slot.waiting.pop_front().unwrap()
     }
 }
 
@@ -141,23 +153,30 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
-    fn waiting_request_is_replaced() {
+    fn waiting_requests_are_replaced_per_window() {
         let (tx, rx) = mpsc::channel();
         let queue = RenderQueue { inner: Arc::new((Mutex::new(Slot::default()), Condvar::new())) };
-        // Submit several before any worker runs: only the last survives.
+        // Submit several from two windows before any worker runs: the last of
+        // each survives, and neither replaces the other's.
         for seq in 1..=5 {
-            queue.submit(Job { seq, kind: JobKind::Formula, text: format!("x^{seq}"), prelude: Ok(String::new()) });
+            for window in ["a", "b"] {
+                let text = format!("x^{seq}");
+                queue.submit(window, Job { seq, kind: JobKind::Formula, text, prelude: Ok(String::new()) });
+            }
         }
         let worker = queue.clone();
         thread::spawn(move || {
             let renderer = Renderer::new();
             loop {
-                tx.send(render(&renderer, worker.take())).unwrap();
+                let (window, job) = worker.take();
+                tx.send((window, render(&renderer, job))).unwrap();
             }
         });
-        match rx.recv().unwrap() {
-            RenderResult::Formula { seq, .. } => assert_eq!(seq, 5),
-            other => panic!("unexpected {other:?}"),
+        for expected in ["a", "b"] {
+            match rx.recv().unwrap() {
+                (window, RenderResult::Formula { seq, .. }) => assert_eq!((window.as_str(), seq), (expected, 5)),
+                other => panic!("unexpected {other:?}"),
+            }
         }
         assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err());
     }

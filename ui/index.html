@@ -21,14 +21,7 @@
       <ul id="file-list" class="file-list" role="listbox" aria-label="Files" tabindex="0"></ul>
     </section>
 
-    <section class="workspace">
-      <nav id="tab-bar" class="tab-bar" role="tablist" aria-label="Open files"></nav>
-      <div id="frames" class="frames">
-        <!-- Shown when no tab is selected: details of the selected file. -->
-        <section id="inspector" class="frame inspector" aria-label="File details"></section>
-        <!-- Editor tabs add their frames here. -->
-      </div>
-    </section>
+    <section id="inspector" class="inspector" aria-label="File details"></section>
 
     <footer class="status">
       <span id="message" class="message" aria-live="polite"></span>
@@ -37,20 +30,7 @@
     </footer>
   </main>
 
-  <template id="editor-frame">
-    <section class="frame editor-frame">
-      <textarea class="editor" spellcheck="false" autocomplete="off"
-        autocapitalize="off" autocorrect="off"></textarea>
-      <div class="preview" aria-label="Rendered">
-        <picture class="formula" hidden>
-          <source media="(prefers-color-scheme: dark)">
-          <img alt="">
-        </picture>
-        <article class="document" hidden></article>
-      </div>
-    </section>
-  </template>
-
-  <script src="main.js"></script>
+  <script src="common.js"></script>
+  <script src="home.js"></script>
 </body>
 </html>
