@@ -962,6 +962,7 @@ async function write(name, text) {
 // Shortcuts use Cmd on macOS and Ctrl on Windows and Linux.
 //   Mod+S        save
 //   Mod+Shift+T  close the current tab
+//   Mod+Shift+[  previous tab, Mod+Shift+]  next tab (wrapping around)
 const IS_MAC = /Mac/.test(navigator.platform || navigator.userAgent);
 
 document.addEventListener("keydown", (e) => {
@@ -974,8 +975,21 @@ document.addEventListener("keydown", (e) => {
   } else if (e.shiftKey && key === "t") {
     e.preventDefault();
     if (active) closeTab(active);
+  } else if (e.shiftKey && (e.code === "BracketLeft" || e.code === "BracketRight")) {
+    // By key position: with Shift held, e.key is "{" or "}" on many layouts.
+    e.preventDefault();
+    cycleTab(e.code === "BracketRight" ? 1 : -1);
   }
 });
+
+// Move to the next (1) or previous (-1) tab, wrapping. From the inspector,
+// next goes to the first tab and previous to the last.
+function cycleTab(step) {
+  if (tabs.length === 0) return;
+  const i = tabs.indexOf(active);
+  const next = i < 0 ? (step > 0 ? 0 : tabs.length - 1) : (i + step + tabs.length) % tabs.length;
+  if (tabs[next] !== active) activateTab(tabs[next]);
+}
 
 // ================================================================ rendering
 
