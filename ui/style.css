@@ -57,6 +57,7 @@ button { font: inherit; color: inherit; }
 }
 .splitter:hover, .splitter.dragging { background: var(--accent); opacity: 0.35; }
 body.resizing { cursor: col-resize; user-select: none; }
+body.resizing-rows { cursor: row-resize; user-select: none; }
 
 .files {
   display: grid;
@@ -183,16 +184,20 @@ button:disabled { opacity: 0.45; cursor: default; }
 
 .document-view {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: clamp(160px, var(--source-width, 50%), calc(100% - 160px)) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr) 26px;
   height: 100vh;
 }
 /* Nothing to render: the source takes the whole window. */
 .document-view.plain { grid-template-columns: 1fr; }
-.document-view.plain .preview { display: none; }
+.document-view.plain .preview, .document-view.plain .splitter { display: none; }
 /* A narrow window stacks the source above the rendering. */
 @media (max-width: 559px) {
-  .document-view { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr) minmax(0, 1fr) 26px; }
+  .document-view {
+    grid-template-columns: 1fr;
+    grid-template-rows: clamp(80px, var(--source-height, calc(50% - 13px)), calc(100% - 106px)) minmax(0, 1fr) 26px;
+  }
+  .document-view .splitter { top: auto; bottom: -3px; left: 0; right: 0; width: auto; height: 6px; cursor: row-resize; }
   .document-view.plain { grid-template-rows: minmax(0, 1fr) 26px; }
   .document-view .source { border-right: 0; border-bottom: 1px solid var(--line); }
 }
@@ -250,6 +255,8 @@ button:disabled { opacity: 0.45; cursor: default; }
   margin: 0 auto;
   font: 15px/1.6 Georgia, "Iowan Old Style", serif;
 }
+/* In a document window the text fills the pane: the divider sets its width. */
+.preview .document { max-width: none; }
 .document :first-child { margin-top: 0; }
 .document code, .document pre {
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -263,10 +270,17 @@ button:disabled { opacity: 0.45; cursor: default; }
 /* Drawings keep their own background, transparent if they have none. */
 .document .embed.graphic { text-align: center; margin: 0.8em 0; }
 .document .embed.graphic img, img.graphic { max-width: 100%; }
+/* Embeds with words on their line in the source: placed like a character, any
+   size, centered on the text's middle (snippets do not say where their own
+   baseline is). Tall ones push the lines apart. */
+.document .embed.inline { display: inline-block; margin: 0; padding: 0; max-width: 100%; vertical-align: middle; }
+.document .embed.inline img { max-width: 100%; height: auto; }
+.document .embed-error.inline { padding: 0 6px; }
 /* Embeds that share a line in the source: equal columns, never wrapped. What is
    too wide for its column shrinks to fit. */
 .document .embed-row { display: flex; gap: 1.5em; align-items: center; margin: 0.8em 0; }
 .document .embed-row > .embed { flex: 1 1 0; min-width: 0; margin: 0; }
+.document .embed-row > .embed.formula { padding: 0; }
 .document .embed-row img { max-width: 100%; height: auto; }
 /* Prose reads from the top, so columns with any start there. */
 .document .embed-row:has(> .embed.document, > .embed.text) { align-items: flex-start; }

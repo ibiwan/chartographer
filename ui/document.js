@@ -230,6 +230,12 @@ editor.addEventListener("scroll", () => {
 });
 new ResizeObserver(drawPicked).observe(editor);
 
+// Source beside the rendering, or above it in a narrow window (see style.css).
+const narrow = window.matchMedia("(max-width: 559px)");
+makeSplitter($("splitter"), view, () =>
+  narrow.matches ? { name: "source-height", stacked: true } : { name: "source-width" },
+);
+
 preview.addEventListener("click", (e) => {
   const el = e.target.closest(".embed");
   if (!el) return pick(null);

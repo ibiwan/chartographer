@@ -7,10 +7,13 @@
 //!
 //! Embeds use image syntax, `![alt](target)`. The caller decides which targets
 //! are embeds and supplies their finished HTML; each is rendered on its own,
-//! so nothing in it can change the formatting around it. Embeds are blocks: one
-//! inside a paragraph splits it, with the text before and after it as
-//! paragraphs of their own. Embeds on one line, with only spaces between them,
-//! go side by side in a `div.embed-row`; a line break between them stacks them.
+//! so nothing in it can change the formatting around it. What else is on an
+//! embed's source line decides where it goes:
+//!
+//! - nothing: a block, splitting the paragraph if there is text on other lines;
+//! - only other embeds: side by side with them, in a `div.embed-row`;
+//! - words: in the sentence, like a character, as a `span.inline`. Embeds that
+//!   cannot be inline (prose) are blocks here too, and split the paragraph.
 
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
 
@@ -19,10 +22,40 @@ pub fn to_html(src: &str) -> String {
     to_html_with(src, &mut |_, _| None)
 }
 
+/// A snippet to put in a document.
+pub struct Embed {
+    /// Its element's attributes, but for the class: `data-id="…" title="…"`.
+    pub attributes: String,
+    /// Its element's classes, e.g. `embed formula`.
+    pub class: String,
+    pub body: String,
+    /// The body to use in a sentence, if it can go in one. It must have no
+    /// block elements, which cannot be inside a paragraph.
+    pub inline_body: Option<String>,
+}
+
+impl Embed {
+    fn block(self) -> String {
+        let Embed { attributes, class, body, .. } = self;
+        format!("<div class=\"{class}\" {attributes}>{body}</div>")
+    }
+
+    fn inline(self, body: &str) -> String {
+        let Embed { attributes, class, .. } = self;
+        format!("<span class=\"{class} inline\" {attributes}>{body}</span>")
+    }
+}
+
+/// Part of a run of inline content.
+enum Piece<'a> {
+    Event(Event<'a>),
+    Embed(Embed),
+}
+
 /// Render a Markdown document to an HTML fragment. `embed` is called with each
-/// image's target and alt text; returning HTML puts that in its place as a
-/// block, and `None` leaves an ordinary image.
-pub fn to_html_with(src: &str, embed: &mut dyn FnMut(&str, &str) -> Option<String>) -> String {
+/// image's target and alt text; returning an embed puts that in its place, and
+/// `None` leaves an ordinary image.
+pub fn to_html_with(src: &str, embed: &mut dyn FnMut(&str, &str) -> Option<Embed>) -> String {
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
     let mut events = Parser::new_ext(src, options).map(|event| match event {
         // Never pass raw HTML through: show it as text.
@@ -31,29 +64,13 @@ pub fn to_html_with(src: &str, embed: &mut dyn FnMut(&str, &str) -> Option<Strin
     });
 
     let mut out: Vec<Event> = Vec::new();
-    // Where the embeds are in `out`.
-    let mut embeds: Vec<usize> = Vec::new();
-    // Inline events of the paragraph being read, not yet written out.
-    let mut para: Option<Vec<Event>> = None;
-    // Whether the current paragraph was split by an embed.
-    let mut split = false;
+    // The inline content being read: a paragraph's, or that of a heading, tight
+    // list item or table cell. Laid out when the next block event ends it.
+    let mut run: Vec<Piece> = Vec::new();
     while let Some(event) = events.next() {
         match event {
-            Event::Start(Tag::Paragraph) => {
-                para = Some(Vec::new());
-                split = false;
-            }
-            Event::End(TagEnd::Paragraph) => {
-                let inline = para.take().unwrap_or_default();
-                // A paragraph with no embed stays as written, even if empty.
-                if !split || has_content(&inline) {
-                    push_paragraph(&mut out, inline);
-                } else {
-                    // Keeps an embed ending this paragraph apart from one
-                    // starting the next.
-                    out.push(Event::Html("".into()));
-                }
-            }
+            Event::Start(Tag::Paragraph) => lay_out(&mut out, std::mem::take(&mut run), false),
+            Event::End(TagEnd::Paragraph) => lay_out(&mut out, std::mem::take(&mut run), true),
             Event::Start(Tag::Image { link_type, dest_url, title, id }) => {
                 // The image's own events, through its end, in case it stays.
                 let mut image = vec![];
@@ -72,38 +89,126 @@ pub fn to_html_with(src: &str, embed: &mut dyn FnMut(&str, &str) -> Option<Strin
                     }
                 }
                 match embed(&dest_url, &alt) {
-                    Some(block) => {
-                        // Outside a paragraph (a heading, a tight list item, a
-                        // table cell) the embed just goes in place.
-                        if let Some(inline) = para.as_mut() {
-                            let before = std::mem::take(inline);
-                            if has_content(&before) {
-                                push_paragraph(&mut out, before);
-                            } else if before.iter().any(is_break) {
-                                out.push(Event::SoftBreak);
-                            }
-                            split = true;
-                        }
-                        embeds.push(out.len());
-                        out.push(Event::Html(CowStr::from(block)));
-                    }
+                    Some(embed) => run.push(Piece::Embed(embed)),
                     None => {
                         let start = Event::Start(Tag::Image { link_type, dest_url, title, id });
-                        let target = para.as_mut().unwrap_or(&mut out);
-                        target.push(start);
-                        target.extend(image);
+                        run.push(Piece::Event(start));
+                        run.extend(image.into_iter().map(Piece::Event));
                     }
                 }
             }
-            other => match para.as_mut() {
-                Some(inline) => inline.push(other),
-                None => out.push(other),
-            },
+            e if is_inline(&e) => run.push(Piece::Event(e)),
+            block => {
+                lay_out(&mut out, std::mem::take(&mut run), false);
+                out.push(block);
+            }
         }
     }
+    lay_out(&mut out, run, false);
     let mut html_out = String::new();
-    html::push_html(&mut html_out, join_rows(out, &embeds).into_iter());
+    html::push_html(&mut html_out, out.into_iter());
     html_out
+}
+
+/// Write out a run of inline content, placing its embeds.
+fn lay_out<'a>(out: &mut Vec<Event<'a>>, run: Vec<Piece<'a>>, paragraph: bool) {
+    let has_embed = run.iter().any(|p| matches!(p, Piece::Embed(_)));
+    if !has_embed {
+        // As written, even if empty.
+        let events = run.into_iter().filter_map(|p| match p {
+            Piece::Event(e) => Some(e),
+            Piece::Embed(_) => None,
+        });
+        return push_text(out, events.collect(), paragraph);
+    }
+
+    // For each source line, whether it has words (or anything but embeds).
+    let mut worded = vec![false];
+    for piece in &run {
+        match piece {
+            Piece::Event(e) if is_break(e) => worded.push(false),
+            Piece::Event(e) if is_content(e) => *worded.last_mut().unwrap() = true,
+            _ => {}
+        }
+    }
+
+    // Blocks on one line so far, then the text since them.
+    let mut row: Vec<String> = vec![];
+    let mut text: Vec<Event> = vec![];
+    let mut line = 0;
+    for piece in run {
+        match piece {
+            Piece::Event(e) => {
+                line += usize::from(is_break(&e));
+                text.push(e);
+            }
+            Piece::Embed(mut embed) => {
+                if worded[line] && let Some(body) = embed.inline_body.take() {
+                    text.push(Event::InlineHtml(embed.inline(&body).into()));
+                    continue;
+                }
+                if text.iter().any(|e| is_break(e) || is_content(e)) {
+                    push_row(out, &mut row);
+                    push_rest(out, &mut text, paragraph);
+                }
+                text.clear();
+                row.push(embed.block());
+            }
+        }
+    }
+    push_row(out, &mut row);
+    push_rest(out, &mut text, paragraph);
+}
+
+/// Blocks that share a line: alone as it is, several in a row.
+fn push_row(out: &mut Vec<Event>, row: &mut Vec<String>) {
+    let blocks = std::mem::take(row);
+    match blocks.len() {
+        0 => {}
+        1 => out.push(Event::Html(blocks.concat().into())),
+        _ => out.push(Event::Html(format!("<div class=\"embed-row\">{}</div>", blocks.concat()).into())),
+    }
+}
+
+/// The text between blocks, unless there is nothing in it.
+fn push_rest<'a>(out: &mut Vec<Event<'a>>, text: &mut Vec<Event<'a>>, paragraph: bool) {
+    let text = std::mem::take(text);
+    if text.iter().any(is_content) {
+        push_text(out, trim(text), paragraph);
+    }
+}
+
+fn push_text<'a>(out: &mut Vec<Event<'a>>, text: Vec<Event<'a>>, paragraph: bool) {
+    if paragraph {
+        out.push(Event::Start(Tag::Paragraph));
+    }
+    out.extend(text);
+    if paragraph {
+        out.push(Event::End(TagEnd::Paragraph));
+    }
+}
+
+fn is_inline(e: &Event) -> bool {
+    match e {
+        Event::Start(tag) => matches!(tag, Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. }),
+        Event::End(tag) => {
+            matches!(tag, TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link)
+        }
+        Event::Text(_) | Event::Code(_) | Event::SoftBreak | Event::HardBreak => true,
+        _ => false,
+    }
+}
+
+fn is_break(e: &Event) -> bool {
+    matches!(e, Event::SoftBreak | Event::HardBreak)
+}
+
+/// Anything but breaks and blank text.
+fn is_content(e: &Event) -> bool {
+    match e {
+        Event::Text(t) => !t.trim().is_empty(),
+        e => !is_break(e),
+    }
 }
 
 /// Every image target in a Markdown document, in order (embeds among them),
@@ -118,47 +223,9 @@ pub fn image_targets(src: &str) -> Vec<String> {
         .collect()
 }
 
-/// Wrap each run of embeds that share a line in a row.
-fn join_rows<'a>(events: Vec<Event<'a>>, embeds: &[usize]) -> Vec<Event<'a>> {
-    let blank = |e: &Event| matches!(e, Event::Text(t) if t.trim().is_empty());
-    let mut opens = vec![];
-    let mut closes = vec![];
-    for run in embeds.chunk_by(|a, b| events[a + 1..*b].iter().all(blank)) {
-        if let [first, .., last] = run {
-            opens.push(*first);
-            closes.push(*last);
-        }
-    }
-    let mut out = Vec::with_capacity(events.len() + 2 * opens.len());
-    for (i, event) in events.into_iter().enumerate() {
-        if opens.contains(&i) {
-            out.push(Event::Html("<div class=\"embed-row\">".into()));
-        }
-        out.push(event);
-        if closes.contains(&i) {
-            out.push(Event::Html("</div>".into()));
-        }
-    }
-    out
-}
-
-fn is_break(e: &Event) -> bool {
-    matches!(e, Event::SoftBreak | Event::HardBreak)
-}
-
-fn push_paragraph<'a>(out: &mut Vec<Event<'a>>, inline: Vec<Event<'a>>) {
-    out.push(Event::Start(Tag::Paragraph));
-    out.extend(trim(inline));
-    out.push(Event::End(TagEnd::Paragraph));
-}
-
 /// Drop line breaks and spaces left at either end by a split.
 fn trim(mut inline: Vec<Event>) -> Vec<Event> {
-    let blank = |e: &Event| match e {
-        Event::SoftBreak | Event::HardBreak => true,
-        Event::Text(t) => t.trim().is_empty(),
-        _ => false,
-    };
+    let blank = |e: &Event| !is_content(e);
     while inline.first().is_some_and(blank) {
         inline.remove(0);
     }
@@ -172,14 +239,6 @@ fn trim(mut inline: Vec<Event>) -> Vec<Event> {
         *t = CowStr::from(t.trim_end().to_owned());
     }
     inline
-}
-
-fn has_content(inline: &[Event]) -> bool {
-    inline.iter().any(|e| match e {
-        Event::SoftBreak | Event::HardBreak => false,
-        Event::Text(t) => !t.trim().is_empty(),
-        _ => true,
-    })
 }
 
 /// Escape text for HTML content or a double-quoted attribute.
@@ -202,8 +261,22 @@ pub fn escape(s: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Shows an embed as `[alt]`, `<alt>` in a sentence; `prose1` cannot be inline.
     fn embeds(src: &str) -> String {
-        to_html_with(src, &mut |dest, alt| (dest == "abc123").then(|| format!("<div>[{alt}]</div>")))
+        let html = to_html_with(src, &mut |dest, alt| {
+            ["abc123", "prose1"].contains(&dest).then(|| Embed {
+                attributes: "id".into(),
+                class: "embed".into(),
+                body: alt.to_owned(),
+                inline_body: (dest == "abc123").then(|| alt.to_owned()),
+            })
+        });
+        html.replace("<div class=\"embed\" id>", "[")
+            .replace("<div class=\"embed-row\">", "{")
+            .replace("</div></div>", "]}")
+            .replace("</div>", "]")
+            .replace("<span class=\"embed inline\" id>", "<")
+            .replace("</span>", ">")
     }
 
     #[test]
@@ -219,38 +292,36 @@ mod tests {
     }
 
     #[test]
-    fn embed_alone_replaces_its_paragraph() {
-        assert_eq!(embeds("![the *rule*](abc123)\n"), "<div>[the rule]</div>");
+    fn embed_alone_on_its_line_is_a_block() {
+        assert_eq!(embeds("![the *rule*](abc123)\n"), "[the rule]");
+        assert_eq!(embeds("one\n![x](abc123)\n![y](abc123)\ntwo\n"), "<p>one</p>\n[x][y]\n<p>two</p>\n");
+        assert_eq!(embeds("![x](abc123)  \n![y](abc123)\n"), "[x][y]");
+        assert_eq!(embeds("![x](abc123)\n\n![y](abc123)\n"), "[x][y]");
     }
 
     #[test]
-    fn embed_mid_sentence_splits_the_paragraph() {
-        assert_eq!(
-            embeds("Before *it* ![x](abc123) after.\n"),
-            "<p>Before <em>it</em></p>\n<div>[x]</div>\n<p>after.</p>\n"
-        );
-        assert_eq!(
-            embeds("First line\n![x](abc123)\n![y](abc123)\nlast\n"),
-            "<p>First line</p>\n<div>[x]</div>\n<div>[y]</div>\n<p>last</p>\n"
-        );
+    fn embeds_alone_together_share_a_row() {
+        assert_eq!(embeds("![x](abc123) ![y](prose1)\n"), "{[x][y]}");
+        assert_eq!(embeds("a\n![x](abc123)![y](abc123)\nb\n"), "<p>a</p>\n{[x][y]}\n<p>b</p>\n");
+        assert_eq!(embeds("- ![x](abc123) ![y](abc123)\n"), "<ul>\n<li>{[x][y]}</li>\n</ul>\n");
     }
 
     #[test]
-    fn embeds_on_one_line_share_a_row() {
-        let row = "<div class=\"embed-row\"><div>[x]</div> <div>[y]</div></div>";
-        let bare = row.replace("> <", "><");
-        assert_eq!(embeds("![x](abc123) ![y](abc123)\n"), bare);
-        assert_eq!(embeds("![x](abc123)![y](abc123)\n"), bare);
-        assert_eq!(embeds("- ![x](abc123) ![y](abc123)\n"), format!("<ul>\n<li>{row}</li>\n</ul>\n"));
-        // Two rows, stacked, with text around them.
-        assert_eq!(
-            embeds("a ![x](abc123) ![y](abc123)\n![x](abc123) ![y](abc123) b\n"),
-            format!("<p>a</p>\n{bare}\n{bare}\n<p>b</p>\n")
-        );
-        // Words, breaks and separate paragraphs keep them apart.
-        for src in ["![x](abc123) and ![y](abc123)", "![x](abc123)  \n![y](abc123)", "![x](abc123)\n\n![y](abc123)", "- ![x](abc123)\n- ![y](abc123)"] {
-            assert!(!embeds(src).contains("embed-row"), "{src}");
-        }
+    fn embeds_among_words_stay_in_the_sentence() {
+        assert_eq!(embeds("Since *it* ![x](abc123) is, ![y](abc123).\n"), "<p>Since <em>it</em> <x> is, <y>.</p>\n");
+        // Only its own line counts.
+        assert_eq!(embeds("so ![x](abc123)\n![y](abc123)\nend\n"), "<p>so <x></p>\n[y]\n<p>end</p>\n");
+        // Outside paragraphs too.
+        assert_eq!(embeds("- so ![x](abc123)\n- b\n"), "<ul>\n<li>so <x></li>\n<li>b</li>\n</ul>\n");
+        assert_eq!(embeds("# On ![x](abc123)\n"), "<h1>On <x></h1>\n");
+        assert_eq!(embeds("**![x](abc123)**\n"), "<p><strong><x></strong></p>\n");
+    }
+
+    #[test]
+    fn prose_among_words_splits_the_paragraph() {
+        assert_eq!(embeds("Before ![x](prose1) after.\n"), "<p>Before</p>\n[x]\n<p>after.</p>\n");
+        assert_eq!(embeds("a ![x](prose1) ![y](prose1)\n"), "<p>a</p>\n{[x][y]}");
+        assert_eq!(embeds("- a ![x](prose1)\n"), "<ul>\n<li>a[x]</li>\n</ul>\n");
     }
 
     #[test]
@@ -259,8 +330,11 @@ mod tests {
     }
 
     #[test]
-    fn embeds_outside_paragraphs_stay_in_place() {
-        assert_eq!(embeds("- ![x](abc123)\n- two\n"), "<ul>\n<li><div>[x]</div></li>\n<li>two</li>\n</ul>\n");
+    fn code_and_tables_survive() {
+        let src = "```\n![x](abc123)\n```\n\n| a |\n|---|\n| ![x](abc123) |\n";
+        let html = embeds(src);
+        assert!(html.contains("<pre><code>![x](abc123)\n</code></pre>"), "{html}");
+        assert!(html.contains("<td>[x]</td>"), "{html}");
     }
 
     #[test]

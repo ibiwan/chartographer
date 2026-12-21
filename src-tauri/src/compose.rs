@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 
 use chartographer_corpus::{Corpus, Kind, is_id};
-use chartographer_render::{Renderer, graphic, markdown};
-use markdown::escape;
+use chartographer_render::{MathStyle, Renderer, graphic, markdown};
+use markdown::{Embed, escape};
 
 pub struct Composer<'a> {
     renderer: &'a Renderer,
@@ -45,9 +45,9 @@ impl<'a> Composer<'a> {
         markdown::to_html_with(text, &mut |target, alt| self.embed(target, alt))
     }
 
-    /// The HTML for one `![alt](target)`, or `None` if the target is not an id
+    /// The snippet for one `![alt](target)`, or `None` if the target is not an id
     /// (an ordinary image).
-    fn embed(&mut self, target: &str, alt: &str) -> Option<String> {
+    fn embed(&mut self, target: &str, alt: &str) -> Option<Embed> {
         let id = target.trim();
         if !is_id(id) {
             return None;
@@ -55,7 +55,15 @@ impl<'a> Composer<'a> {
         Some(self.snippet(id, alt).unwrap_or_else(|why| placeholder(id, alt, &why)))
     }
 
-    fn snippet(&mut self, id: &str, alt: &str) -> Result<String, String> {
+    fn formula(&self, text: &str, alt: &str, style: MathStyle) -> Result<String, String> {
+        let prelude = self.prelude.as_ref().map_err(|e| format!("math prelude: {e}"))?;
+        let r = self.renderer.render_math(prelude, text, style).map_err(|diags| {
+            diags.first().map_or("could not render".into(), |d| d.message.clone())
+        })?;
+        Ok(picture(&r.light, &r.dark, alt))
+    }
+
+    fn snippet(&mut self, id: &str, alt: &str) -> Result<Embed, String> {
         let (name, kind) = match self.by_id.get(id).map(Vec::as_slice) {
             None | Some([]) => return Err("no file has this id".into()),
             Some([one]) => one.clone(),
@@ -70,19 +78,11 @@ impl<'a> Composer<'a> {
             return Err(format!("circular reference: {}", path.join(" → ")));
         }
         let text = self.corpus.read(&name).map_err(|e| e.to_string())?;
+        let mut inline_body = None;
         let body = match kind {
             Kind::Formula => {
-                let prelude = self.prelude.as_ref().map_err(|e| format!("math prelude: {e}"))?;
-                let r = self.renderer.render_math(prelude, &text).map_err(|diags| {
-                    diags.first().map_or("could not render".into(), |d| d.message.clone())
-                })?;
-                format!(
-                    "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"{}\">\
-                     <img alt=\"{}\" src=\"{}\"></picture>",
-                    svg_url(&r.dark),
-                    escape(alt),
-                    svg_url(&r.light),
-                )
+                inline_body = Some(self.formula(&text, alt, MathStyle::Inline)?);
+                self.formula(&text, alt, MathStyle::Display)?
             }
             Kind::Document => {
                 self.stack.push(id.to_owned());
@@ -92,13 +92,11 @@ impl<'a> Composer<'a> {
             }
             Kind::Text => format!("<pre>{}</pre>", escape(&text)),
             // As an image, so nothing in the SVG can run.
-            Kind::Graphic => format!(
-                "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"{}\">\
-                 <img alt=\"{}\" src=\"{}\"></picture>",
-                svg_url(&graphic::dark(&text)),
-                escape(alt),
-                svg_url(&text),
-            ),
+            Kind::Graphic => {
+                let picture = picture(&text, &graphic::dark(&text), alt);
+                inline_body = Some(picture.clone());
+                picture
+            }
             Kind::Settings | Kind::Other => return Err(format!("{name} cannot be embedded")),
         };
         let class = match kind {
@@ -107,21 +105,40 @@ impl<'a> Composer<'a> {
             Kind::Graphic => "graphic",
             _ => "text",
         };
-        Ok(format!(
-            "<div class=\"embed {class}\" data-id=\"{id}\" title=\"{}\">{body}</div>",
-            escape(if alt.is_empty() { id } else { alt })
-        ))
+        Ok(Embed {
+            attributes: attributes(id, if alt.is_empty() { id } else { alt }),
+            class: format!("embed {class}"),
+            body,
+            inline_body,
+        })
     }
 }
 
-fn placeholder(id: &str, alt: &str, why: &str) -> String {
-    let label = if alt.is_empty() { id.to_owned() } else { format!("{alt} ({id})") };
+/// An image with a light and a dark version. As an image, so nothing in the
+/// SVG can run.
+fn picture(light: &str, dark: &str, alt: &str) -> String {
     format!(
-        "<div class=\"embed embed-error\" data-id=\"{id}\" title=\"{}\">⚠ {}: {}</div>",
-        escape(why),
-        escape(&label),
-        escape(why)
+        "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"{}\">\
+         <img alt=\"{}\" src=\"{}\"></picture>",
+        svg_url(dark),
+        escape(alt),
+        svg_url(light),
     )
+}
+
+fn placeholder(id: &str, alt: &str, why: &str) -> Embed {
+    let label = if alt.is_empty() { id.to_owned() } else { format!("{alt} ({id})") };
+    let body = format!("⚠ {}: {}", escape(&label), escape(why));
+    Embed {
+        attributes: attributes(id, why),
+        class: "embed embed-error".into(),
+        inline_body: Some(body.clone()),
+        body,
+    }
+}
+
+fn attributes(id: &str, title: &str) -> String {
+    format!("data-id=\"{id}\" title=\"{}\"", escape(title))
 }
 
 /// A data URL for an SVG, safe inside a double-quoted attribute and a srcset.

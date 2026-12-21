@@ -89,6 +89,48 @@ function confirmAction(text, title, okLabel) {
   return window.__TAURI__.dialog.ask(text, { title, kind: "warning", okLabel, cancelLabel: "Cancel" });
 }
 
+// A divider that drags to resize the pane before it; double-click resets it.
+// The pane's size is a share of the window, so it keeps its proportion when the
+// window is resized, held in the CSS variable `--<name>` on `container` and
+// remembered under `name` between runs. `layout()` gives the name for the
+// layout showing now, and whether it is `stacked` (one pane above the other).
+function makeSplitter(splitter, container, layout) {
+  const set = (name, share) => {
+    if (share > 0 && share < 1) container.style.setProperty(`--${name}`, `${(share * 100).toFixed(2)}%`);
+    else container.style.removeProperty(`--${name}`);
+  };
+  const restore = () => set(layout().name, Number(localStorage.getItem(layout().name)));
+  restore();
+  window.addEventListener("resize", restore);
+
+  let dragged = null; // { name, share } once the pointer has moved
+  splitter.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    dragged = null;
+    splitter.setPointerCapture(e.pointerId);
+    splitter.classList.add("dragging");
+    document.body.classList.add(layout().stacked ? "resizing-rows" : "resizing");
+  });
+  splitter.addEventListener("pointermove", (e) => {
+    if (!splitter.hasPointerCapture(e.pointerId)) return;
+    const { name, stacked } = layout();
+    const at = stacked ? e.clientY / window.innerHeight : e.clientX / window.innerWidth;
+    dragged = { name, share: Math.min(0.9, Math.max(0.1, at)) };
+    set(name, dragged.share);
+  });
+  // The drag ended, or was cut short.
+  splitter.addEventListener("lostpointercapture", () => {
+    splitter.classList.remove("dragging");
+    document.body.classList.remove("resizing", "resizing-rows");
+    if (dragged) localStorage.setItem(dragged.name, String(dragged.share));
+    dragged = null;
+  });
+  splitter.addEventListener("dblclick", () => {
+    localStorage.removeItem(layout().name);
+    set(layout().name, null);
+  });
+}
+
 // Anything unexpected: show it rather than fail silently.
 window.addEventListener("error", (e) => {
   setMessage(`Unexpected error: ${e.message}`, true, "unexpected");

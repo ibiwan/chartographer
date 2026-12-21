@@ -104,40 +104,7 @@ on("documents", (open) => {
 
 // ================================================================ layout
 
-// The file list's width, as a share of the window so it keeps its proportion
-// when the window is resized. Remembered between runs.
-const appGrid = document.querySelector(".app");
-const splitter = $("splitter");
-const WIDTH_KEY = "files-width";
-
-function setFilesWidth(share) {
-  if (share == null || !(share > 0 && share < 1)) return appGrid.style.removeProperty("--files-width");
-  appGrid.style.setProperty("--files-width", `${(share * 100).toFixed(2)}%`);
-}
-setFilesWidth(Number(localStorage.getItem(WIDTH_KEY)) || null);
-
-splitter.addEventListener("pointerdown", (e) => {
-  e.preventDefault();
-  splitter.setPointerCapture(e.pointerId);
-  splitter.classList.add("dragging");
-  document.body.classList.add("resizing");
-});
-splitter.addEventListener("pointermove", (e) => {
-  if (!splitter.hasPointerCapture(e.pointerId)) return;
-  const share = Math.min(0.9, Math.max(0.1, e.clientX / window.innerWidth));
-  setFilesWidth(share);
-});
-splitter.addEventListener("pointerup", (e) => {
-  splitter.releasePointerCapture(e.pointerId);
-  splitter.classList.remove("dragging");
-  document.body.classList.remove("resizing");
-  const share = parseFloat(appGrid.style.getPropertyValue("--files-width")) / 100;
-  if (share) localStorage.setItem(WIDTH_KEY, String(share));
-});
-splitter.addEventListener("dblclick", () => {
-  localStorage.removeItem(WIDTH_KEY);
-  setFilesWidth(null);
-});
+makeSplitter($("splitter"), document.querySelector(".app"), () => ({ name: "files-width" }));
 
 // ================================================================ document windows
 

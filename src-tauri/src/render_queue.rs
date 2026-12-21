@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use chartographer_corpus::Corpus;
-use chartographer_render::Renderer;
+use chartographer_render::{MathStyle, Renderer};
 
 use crate::compose::Composer;
 use serde::{Deserialize, Serialize};
@@ -155,7 +155,7 @@ fn render(renderer: &Renderer, job: Job) -> RenderResult {
             return RenderResult::Err { seq: job.seq, errors };
         }
     };
-    match renderer.render_math(prelude, &job.text) {
+    match renderer.render_math(prelude, &job.text, MathStyle::Display) {
         Ok(r) => RenderResult::Formula { seq: job.seq, light: r.light, dark: r.dark },
         Err(diags) => RenderResult::Err {
             seq: job.seq,
