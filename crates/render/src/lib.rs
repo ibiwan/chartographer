@@ -4,6 +4,7 @@
 //! corpus prelude (the caller's `#let` definitions and rules), then the math.
 //! The `$ ... $` delimiters are added here; the caller passes only the math.
 
+pub mod graphic;
 pub mod markdown;
 
 use std::collections::HashMap;

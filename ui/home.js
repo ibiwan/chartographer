@@ -1093,24 +1093,18 @@ function showFitted(slot, result) {
     inner.style.transform = `translateX(-50%) scale(${s})`;
   };
 
-  if (result.kind === "formula") {
+  if (result.kind === "formula" || result.kind === "graphic") {
+    // As an image, so nothing in an SVG can run.
     const picture = document.createElement("picture");
     const source = document.createElement("source");
     source.media = "(prefers-color-scheme: dark)";
     source.srcset = svgUrl(result.dark);
     const img = document.createElement("img");
     img.alt = "";
+    if (result.kind === "graphic") img.className = "graphic";
     img.src = svgUrl(result.light);
     picture.append(source, img);
     inner.append(picture);
-    img.decode().then(fit, fit);
-  } else if (result.kind === "graphic") {
-    // As an image, so nothing in the SVG can run; on white, as drawn.
-    const img = document.createElement("img");
-    img.alt = "";
-    img.className = "graphic";
-    img.src = svgUrl(result.svg);
-    inner.append(img);
     img.decode().then(fit, fit);
   } else {
     const article = document.createElement("article");

@@ -564,6 +564,7 @@ name = "chartographer-render"
 version = "0.1.0"
 dependencies = [
  "pulldown-cmark",
+ "regex",
  "typst",
  "typst-assets",
  "typst-layout",

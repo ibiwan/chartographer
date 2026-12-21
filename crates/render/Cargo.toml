@@ -10,3 +10,4 @@ typst-svg.workspace = true
 typst-assets.workspace = true
 typst-layout.workspace = true
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
+regex = "1.13"

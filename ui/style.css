@@ -260,9 +260,9 @@ button:disabled { opacity: 0.45; cursor: default; }
 .document th, .document td { border: 1px solid var(--line); padding: 3px 8px; }
 /* Embedded snippets (![alt](id)): blocks, otherwise styled like the rest. */
 .document .embed.formula { text-align: center; margin: 0.8em 0; }
-/* Drawings are made for paper: show them on white, as drawn. */
+/* Drawings keep their own background, transparent if they have none. */
 .document .embed.graphic { text-align: center; margin: 0.8em 0; }
-.document .embed.graphic img, img.graphic { max-width: 100%; background: #fff; }
+.document .embed.graphic img, img.graphic { max-width: 100%; }
 /* One click on an embed (or its reference) picks it; a double-click opens it. */
 .document .embed { cursor: pointer; border-radius: 3px; }
 .document .embed.picked { outline: 1.5px solid var(--accent); outline-offset: 3px; }

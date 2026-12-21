@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use chartographer_corpus::{Corpus, Kind, is_id};
-use chartographer_render::{Renderer, markdown};
+use chartographer_render::{Renderer, graphic, markdown};
 use markdown::escape;
 
 pub struct Composer<'a> {
@@ -92,7 +92,13 @@ impl<'a> Composer<'a> {
             }
             Kind::Text => format!("<pre>{}</pre>", escape(&text)),
             // As an image, so nothing in the SVG can run.
-            Kind::Graphic => format!("<img alt=\"{}\" src=\"{}\">", escape(alt), svg_url(&text)),
+            Kind::Graphic => format!(
+                "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"{}\">\
+                 <img alt=\"{}\" src=\"{}\"></picture>",
+                svg_url(&graphic::dark(&text)),
+                escape(alt),
+                svg_url(&text),
+            ),
             Kind::Settings | Kind::Other => return Err(format!("{name} cannot be embedded")),
         };
         let class = match kind {
@@ -159,7 +165,7 @@ mod tests {
             None,
             "![square](aaaaa1)\n\n![](bbbbb2)\n\n![](ccccc3)\n\n![cat](cat.png)\n\n![chart](ddddd4)\n",
         );
-        assert!(html.contains(r#"<div class="embed graphic" data-id="ddddd4" title="chart"><img alt="chart" src="data:image/svg+xml"#), "{html}");
+        assert!(html.contains(r#"<div class="embed graphic" data-id="ddddd4" title="chart"><picture><source media="(prefers-color-scheme: dark)" srcset="data:image/svg+xml"#), "{html}");
         assert!(html.contains(r#"<div class="embed formula" data-id="aaaaa1" title="square"><picture>"#), "{html}");
         assert!(html.contains("data:image/svg+xml;charset=utf-8,%3Csvg"));
         assert!(html.contains(r#"<div class="embed document" data-id="bbbbb2" title="bbbbb2"><p>inner <em>em</em></p>"#));

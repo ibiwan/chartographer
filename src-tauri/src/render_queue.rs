@@ -44,7 +44,7 @@ pub struct Job {
 pub enum RenderResult {
     Formula { seq: u64, light: String, dark: String },
     Document { seq: u64, html: String },
-    Graphic { seq: u64, svg: String },
+    Graphic { seq: u64, light: String, dark: String },
     Err { seq: u64, errors: Vec<ErrorInfo> },
 }
 
@@ -132,7 +132,8 @@ pub fn render_safely(renderer: &Renderer, job: Job) -> RenderResult {
 
 fn render(renderer: &Renderer, job: Job) -> RenderResult {
     if let JobKind::Graphic = job.kind {
-        return RenderResult::Graphic { seq: job.seq, svg: job.text };
+        let dark = chartographer_render::graphic::dark(&job.text);
+        return RenderResult::Graphic { seq: job.seq, light: job.text, dark };
     }
     if let JobKind::Document = job.kind {
         let Some(corpus) = &job.corpus else {
