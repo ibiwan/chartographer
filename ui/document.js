@@ -160,6 +160,10 @@ on("save-now", async (token) => {
   await emitTo(HOME, "save-done", { token, ok });
 });
 on("prelude-changed", requestRender);
+// Another file was saved, created or deleted: embeds may show it.
+on("snippets-changed", () => {
+  if (entry?.kind === "document") requestRender();
+});
 on("renamed", (renamed) => {
   entry = renamed;
 });

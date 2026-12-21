@@ -1,29 +1,161 @@
 //! Markdown documents.
 //!
 //! Plain CommonMark (plus tables and strikethrough) to an HTML fragment. There
-//! is no math syntax: `$` is ordinary text. How documents compose with formula
-//! files is still to be designed.
+//! is no math syntax: `$` is ordinary text.
 //!
 //! Raw HTML in the Markdown is shown as text, never interpreted.
+//!
+//! Embeds use image syntax, `![alt](target)`. The caller decides which targets
+//! are embeds and supplies their finished HTML; each is rendered on its own,
+//! so nothing in it can change the formatting around it. Embeds are blocks: one
+//! inside a paragraph splits it, with the text before and after it as
+//! paragraphs of their own.
 
-use pulldown_cmark::{Event, Options, Parser, html};
+use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
 
-/// Render a Markdown document to an HTML fragment.
+/// Render a Markdown document to an HTML fragment, with no embeds.
 pub fn to_html(src: &str) -> String {
+    to_html_with(src, &mut |_, _| None)
+}
+
+/// Render a Markdown document to an HTML fragment. `embed` is called with each
+/// image's target and alt text; returning HTML puts that in its place as a
+/// block, and `None` leaves an ordinary image.
+pub fn to_html_with(src: &str, embed: &mut dyn FnMut(&str, &str) -> Option<String>) -> String {
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
-    let events = Parser::new_ext(src, options).map(|event| match event {
+    let mut events = Parser::new_ext(src, options).map(|event| match event {
         // Never pass raw HTML through: show it as text.
         Event::Html(raw) | Event::InlineHtml(raw) => Event::Text(raw),
         other => other,
     });
-    let mut out = String::new();
-    html::push_html(&mut out, events);
+
+    let mut out: Vec<Event> = Vec::new();
+    // Inline events of the paragraph being read, not yet written out.
+    let mut para: Option<Vec<Event>> = None;
+    // Whether the current paragraph was split by an embed.
+    let mut split = false;
+    while let Some(event) = events.next() {
+        match event {
+            Event::Start(Tag::Paragraph) => {
+                para = Some(Vec::new());
+                split = false;
+            }
+            Event::End(TagEnd::Paragraph) => {
+                let inline = para.take().unwrap_or_default();
+                // A paragraph with no embed stays as written, even if empty.
+                if !split || has_content(&inline) {
+                    push_paragraph(&mut out, inline);
+                }
+            }
+            Event::Start(Tag::Image { link_type, dest_url, title, id }) => {
+                // The image's own events, through its end, in case it stays.
+                let mut image = vec![];
+                let mut alt = String::new();
+                let mut depth = 1;
+                for e in events.by_ref() {
+                    match &e {
+                        Event::Start(Tag::Image { .. }) => depth += 1,
+                        Event::End(TagEnd::Image) => depth -= 1,
+                        Event::Text(t) | Event::Code(t) => alt.push_str(t),
+                        _ => {}
+                    }
+                    image.push(e);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                match embed(&dest_url, &alt) {
+                    Some(block) => match para.as_mut() {
+                        Some(inline) => {
+                            let before = std::mem::take(inline);
+                            if has_content(&before) {
+                                push_paragraph(&mut out, before);
+                            }
+                            out.push(Event::Html(CowStr::from(block)));
+                            split = true;
+                        }
+                        // Outside a paragraph (a heading, a tight list item,
+                        // a table cell): in place.
+                        None => out.push(Event::Html(CowStr::from(block))),
+                    },
+                    None => {
+                        let start = Event::Start(Tag::Image { link_type, dest_url, title, id });
+                        let target = para.as_mut().unwrap_or(&mut out);
+                        target.push(start);
+                        target.extend(image);
+                    }
+                }
+            }
+            other => match para.as_mut() {
+                Some(inline) => inline.push(other),
+                None => out.push(other),
+            },
+        }
+    }
+    let mut html_out = String::new();
+    html::push_html(&mut html_out, out.into_iter());
+    html_out
+}
+
+fn push_paragraph<'a>(out: &mut Vec<Event<'a>>, inline: Vec<Event<'a>>) {
+    out.push(Event::Start(Tag::Paragraph));
+    out.extend(trim(inline));
+    out.push(Event::End(TagEnd::Paragraph));
+}
+
+/// Drop line breaks and spaces left at either end by a split.
+fn trim(mut inline: Vec<Event>) -> Vec<Event> {
+    let blank = |e: &Event| match e {
+        Event::SoftBreak | Event::HardBreak => true,
+        Event::Text(t) => t.trim().is_empty(),
+        _ => false,
+    };
+    while inline.first().is_some_and(blank) {
+        inline.remove(0);
+    }
+    while inline.last().is_some_and(blank) {
+        inline.pop();
+    }
+    if let Some(Event::Text(t)) = inline.first_mut() {
+        *t = CowStr::from(t.trim_start().to_owned());
+    }
+    if let Some(Event::Text(t)) = inline.last_mut() {
+        *t = CowStr::from(t.trim_end().to_owned());
+    }
+    inline
+}
+
+fn has_content(inline: &[Event]) -> bool {
+    inline.iter().any(|e| match e {
+        Event::SoftBreak | Event::HardBreak => false,
+        Event::Text(t) => !t.trim().is_empty(),
+        _ => true,
+    })
+}
+
+/// Escape text for HTML content or a double-quoted attribute.
+pub fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn embeds(src: &str) -> String {
+        to_html_with(src, &mut |dest, alt| (dest == "abc123").then(|| format!("<div>[{alt}]</div>")))
+    }
 
     #[test]
     fn dollars_are_plain_text() {
@@ -35,5 +167,37 @@ mod tests {
     #[test]
     fn raw_html_is_text() {
         assert!(!to_html("<script>alert(1)</script>\n").contains("<script>"));
+    }
+
+    #[test]
+    fn embed_alone_replaces_its_paragraph() {
+        assert_eq!(embeds("![the *rule*](abc123)\n"), "<div>[the rule]</div>");
+    }
+
+    #[test]
+    fn embed_mid_sentence_splits_the_paragraph() {
+        assert_eq!(
+            embeds("Before *it* ![x](abc123) after.\n"),
+            "<p>Before <em>it</em></p>\n<div>[x]</div>\n<p>after.</p>\n"
+        );
+        assert_eq!(
+            embeds("First line\n![x](abc123)\n![y](abc123)\nlast\n"),
+            "<p>First line</p>\n<div>[x]</div><div>[y]</div>\n<p>last</p>\n"
+        );
+    }
+
+    #[test]
+    fn other_images_stay_images() {
+        assert_eq!(embeds("See ![a cat](cat.png).\n"), "<p>See <img src=\"cat.png\" alt=\"a cat\" />.</p>\n");
+    }
+
+    #[test]
+    fn embeds_outside_paragraphs_stay_in_place() {
+        assert_eq!(embeds("- ![x](abc123)\n- two\n"), "<ul>\n<li><div>[x]</div></li>\n<li>two</li>\n</ul>\n");
+    }
+
+    #[test]
+    fn escapes() {
+        assert_eq!(escape(r#"<a href="x">&'"#), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;");
     }
 }

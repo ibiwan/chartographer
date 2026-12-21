@@ -216,6 +216,16 @@ button:disabled { opacity: 0.45; cursor: default; }
 .document pre { padding: 8px 10px; background: var(--hover); border-radius: 5px; overflow-x: auto; }
 .document table { border-collapse: collapse; }
 .document th, .document td { border: 1px solid var(--line); padding: 3px 8px; }
+/* Embedded snippets (![alt](id)): blocks, otherwise styled like the rest. */
+.document .embed.formula { text-align: center; margin: 0.8em 0; }
+.document .embed-error {
+  margin: 0.8em 0;
+  padding: 4px 8px;
+  border: 1px dashed var(--error);
+  border-radius: 4px;
+  color: var(--error);
+  font: 12px/1.4 -apple-system, system-ui, sans-serif;
+}
 
 /* ------------------------------------------------------------ inspector */
 

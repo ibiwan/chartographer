@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod compose;
 mod documents;
 mod render_queue;
 
@@ -11,7 +12,8 @@ use chartographer_render::Renderer;
 use documents::{Claim, Documents, OpenDocument};
 use render_queue::{Job, JobKind, RenderQueue, RenderResult};
 use serde::Serialize;
-use tauri::menu::{Menu, MenuItem, MenuItemKind};
+use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem};
+use tauri_plugin_opener::OpenerExt;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
@@ -23,6 +25,16 @@ const HOME: &str = "main";
 fn send(app: &AppHandle, window: &str, event: &str, payload: impl Serialize + Clone) {
     if let Err(e) = app.emit_to(window, event, payload) {
         eprintln!("could not send {event} to window {window}: {e}");
+    }
+}
+
+/// Tell open documents that a snippet changed, so their embeds re-render.
+/// `except` is a window that already knows.
+fn snippets_changed(app: &AppHandle, except: Option<&str>) {
+    for d in app.state::<Documents>().list() {
+        if Some(d.label.as_str()) != except {
+            send(app, &d.label, "snippets-changed", ());
+        }
     }
 }
 
@@ -251,7 +263,7 @@ struct Created {
 /// Create an empty file with a fresh id and commit it. `kind` is "formula" or
 /// "document".
 #[tauri::command]
-fn create_file(kind: String, current: State<'_, Current>) -> Result<Created, String> {
+fn create_file(app: AppHandle, kind: String, current: State<'_, Current>) -> Result<Created, String> {
     let kind = match kind.as_str() {
         "formula" => Kind::Formula,
         "document" => Kind::Document,
@@ -260,6 +272,7 @@ fn create_file(kind: String, current: State<'_, Current>) -> Result<Created, Str
     let corpus = current.get()?;
     let entry = corpus.create(kind).map_err(|e| e.to_string())?;
     let outcome = commit(&corpus, &entry.name, Change::Created);
+    snippets_changed(&app, None);
     Ok(Created { entry, outcome })
 }
 
@@ -370,6 +383,7 @@ fn save_document(
     corpus.write(&name, &text).map_err(|e| e.to_string())?;
     let outcome = commit(&corpus, &name, Change::Saved);
     send(&app, HOME, "saved", name);
+    snippets_changed(&app, Some(window.label()));
     Ok(outcome)
 }
 
@@ -409,6 +423,7 @@ fn retry_commit(
         ("corpus", _) => corpus.commit_marker(),
         ("created", _) => corpus.commit(&name, Change::Created),
         ("saved", _) => corpus.commit(&name, Change::Saved),
+        ("deleted", _) => corpus.commit(&name, Change::Deleted),
         ("tags", Some(from)) => corpus.commit_rename(
             &from,
             &name,
@@ -430,6 +445,86 @@ fn retry_commit(
         (other, _) => return Err(format!("cannot retry a commit of kind {other:?}")),
     };
     Ok(CommitOutcome { commit_error: result.err().map(|e| e.to_string()) })
+}
+
+/// What the file list's menu calls showing a file in the system's file manager.
+const REVEAL: &str = if cfg!(target_os = "macos") {
+    "Show in Finder"
+} else if cfg!(windows) {
+    "Show in File Explorer"
+} else {
+    "Show in Folder"
+};
+
+/// Show the file list's right-click menu for one file. A choice comes back to
+/// the home window as a "file-menu" event.
+#[tauri::command]
+fn file_menu(app: AppHandle, window: WebviewWindow, name: String) -> Result<(), String> {
+    let id = |action: &str| format!("file:{action}:{name}");
+    let e = |e: tauri::Error| e.to_string();
+    let menu = Menu::with_items(
+        &app,
+        &[
+            &MenuItem::with_id(&app, id("open"), "Open", true, None::<&str>).map_err(e)?,
+            &MenuItem::with_id(&app, id("reveal"), REVEAL, true, None::<&str>).map_err(e)?,
+            &PredefinedMenuItem::separator(&app).map_err(e)?,
+            // Without its marker the folder is no longer a corpus.
+            &MenuItem::with_id(&app, id("delete"), "Delete…", name != MARKER, None::<&str>).map_err(e)?,
+        ],
+    )
+    .map_err(e)?;
+    window.popup_menu(&menu).map_err(e)
+}
+
+/// Show a file in the system's file manager.
+#[tauri::command]
+fn reveal_file(app: AppHandle, name: String, current: State<'_, Current>) -> Result<(), String> {
+    let path = current.get()?.path(&name).map_err(|e| e.to_string())?;
+    app.opener().reveal_item_in_dir(path).map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Deleted {
+    deleted: bool,
+    /// Its current contents could not be committed first, so nothing was
+    /// deleted. Retry with `force` to delete anyway.
+    keep_error: Option<String>,
+    /// Deleted, but the deletion is not committed.
+    commit_error: Option<String>,
+}
+
+/// Delete a file: commit its current contents (so the deletion can be undone
+/// from the corpus repo's history), close its window, remove it, and commit
+/// that. A window showing it should have saved first.
+#[tauri::command]
+fn delete_file(
+    app: AppHandle,
+    name: String,
+    force: bool,
+    current: State<'_, Current>,
+    docs: State<'_, Documents>,
+) -> Result<Deleted, String> {
+    if name == MARKER {
+        return Err(format!("{MARKER} marks the folder as a corpus, so it cannot be deleted here"));
+    }
+    let corpus = current.get()?;
+    if let Err(e) = corpus.commit(&name, Change::Saved) {
+        if !force {
+            return Ok(Deleted { deleted: false, keep_error: Some(e.to_string()), commit_error: None });
+        }
+    }
+    if let Some(d) = docs.list().into_iter().find(|d| d.name == name) {
+        if let Some(window) = app.get_webview_window(&d.label) {
+            window.destroy().map_err(|e| format!("could not close its window: {e}"))?;
+        }
+        docs.remove(&d.label);
+        announce_documents(&app);
+    }
+    corpus.remove(&name).map_err(|e| e.to_string())?;
+    let commit_error = corpus.commit(&name, Change::Deleted).err().map(|e| e.to_string());
+    snippets_changed(&app, None);
+    Ok(Deleted { deleted: true, keep_error: None, commit_error })
 }
 
 /// Replace a file's tags, which renames it, and commit the rename on its own
@@ -483,8 +578,9 @@ async fn render_preview(
 ) -> Result<RenderResult, String> {
     let renderer = Arc::clone(&renderer);
     let prelude = prelude(&current);
+    let corpus = current.get().ok();
     tauri::async_runtime::spawn_blocking(move || {
-        render_queue::render_safely(&renderer, Job { seq: 0, kind, text, prelude })
+        render_queue::render_safely(&renderer, Job { seq: 0, kind, text, prelude, corpus, id: None })
     })
     .await
     .map_err(|e| e.to_string())
@@ -499,8 +595,11 @@ fn request_render(
     text: String,
     queue: State<'_, RenderQueue>,
     current: State<'_, Current>,
+    docs: State<'_, Documents>,
 ) {
-    queue.submit(window.label(), Job { seq, kind, text, prelude: prelude(&current) });
+    let corpus = current.get().ok();
+    let id = docs.name_of(window.label()).and_then(|name| Corpus::parse_id(&name));
+    queue.submit(window.label(), Job { seq, kind, text, prelude: prelude(&current), corpus, id });
 }
 
 /// The standard menu, with Quit going through the home window's close so that
@@ -536,11 +635,22 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .manage(Current(Mutex::new(initial)))
         .manage(StartupError(startup_error))
         .manage(Documents::default())
         .menu(menu)
         .on_menu_event(|app, event| {
+            // "file:<action>:<name>", from the file list's menu.
+            if let Some((action, name)) = event.id().as_ref().strip_prefix("file:").and_then(|r| r.split_once(':')) {
+                #[derive(Serialize, Clone)]
+                struct FileMenu<'a> {
+                    action: &'a str,
+                    name: &'a str,
+                }
+                send(app, HOME, "file-menu", FileMenu { action, name });
+                return;
+            }
             if event.id() != "quit" {
                 return;
             }
@@ -588,6 +698,9 @@ fn main() {
             set_dirty,
             retry_commit,
             retag_file,
+            file_menu,
+            reveal_file,
+            delete_file,
             peek_file,
             render_preview,
             request_render,

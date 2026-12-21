@@ -406,6 +406,11 @@ impl Corpus {
         git::commit_paths(&self.root, &[from, to], message)
     }
 
+    /// The id in a filename, if it follows the corpus format.
+    pub fn parse_id(name: &str) -> Option<String> {
+        parse_stem(split_ext(name).0).map(|p| p.id)
+    }
+
     /// The id of a file, or its whole name when the name does not parse: what
     /// commit messages call it.
     pub fn label(name: &str) -> String {
@@ -448,6 +453,17 @@ impl Corpus {
             Err(_) => None,
         };
         Ok(Peek { text, size, truncated })
+    }
+
+    /// Delete a file from the corpus folder. Committing that is up to the
+    /// caller ([`Corpus::commit`] with [`git::Change::Deleted`]).
+    pub fn remove(&self, name: &str) -> Result<()> {
+        Ok(fs::remove_file(self.path_of(name)?)?)
+    }
+
+    /// The full path of a file in the corpus.
+    pub fn path(&self, name: &str) -> Result<PathBuf> {
+        self.path_of(name)
     }
 
     pub fn read(&self, name: &str) -> Result<String> {

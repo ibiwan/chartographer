@@ -159,7 +159,8 @@ async function closeDocuments(title, action) {
 function noteCommit(name, change, commitError) {
   if (commitError) {
     failedCommits.set(name, change);
-    setProblem(`commit:${name}`, `${name} saved but not committed: ${commitError}`);
+    const what = change === "deleted" ? "deleted, but the deletion is" : "saved but";
+    setProblem(`commit:${name}`, `${name} ${what} not committed: ${commitError}`);
   } else {
     failedCommits.delete(name);
     setProblem(`commit:${name}`, null);
@@ -393,6 +394,59 @@ fileList.addEventListener("click", (e) => {
   if (name) inspect(name);
   else inspect(null);
 });
+
+// Right-click: select the file and show its menu (Open, Show in Finder,
+// Delete). The choice comes back as a "file-menu" event.
+fileList.addEventListener("contextmenu", (e) => {
+  e.preventDefault();
+  const name = rowName(e);
+  if (!name) return;
+  inspect(name);
+  invoke("file_menu", { name }).catch((err) => setMessage(`File menu: ${err}`, true));
+});
+
+on("file-menu", ({ action, name }) => {
+  const entry = entryFor(name);
+  if (!entry) return setMessage(`${name} is no longer in the corpus`, true);
+  if (action === "open") openDocument(entry);
+  else if (action === "reveal") invoke("reveal_file", { name }).catch((e) => setMessage(`Showing ${name}: ${e}`, true));
+  else if (action === "delete") deleteFile(entry);
+});
+
+// Delete a file, after asking. Its contents are committed first, so the
+// corpus repo's history keeps them; an open window saves and closes first.
+async function deleteFile(entry) {
+  const { name } = entry;
+  const doc = documentFor(name);
+  const open = doc ? "\n\nIts window will save and close." : "";
+  const ok = await confirmAction(
+    `Delete ${name}?\n\nIts current contents stay in the corpus repo's history.${open}`,
+    "Delete file?",
+    "Delete",
+  );
+  if (!ok) return;
+  if (doc && !(await saveDocument(doc))) {
+    const lose = `${name} could not be saved. Delete it anyway, losing the unsaved changes in its window?`;
+    if (!(await confirmAction(lose, "Unsaved changes", "Delete Anyway"))) return;
+  }
+  try {
+    let result = await invoke("delete_file", { name, force: false });
+    if (!result.deleted) {
+      const lose = `Its current contents could not be committed first:\n${result.keepError}\n\n` +
+        "Delete it anyway? Changes since its last commit could not be recovered.";
+      if (!(await confirmAction(lose, "Not committed", "Delete Anyway"))) return;
+      result = await invoke("delete_file", { name, force: true });
+    }
+    failedCommits.delete(name);
+    setProblem(`commit:${name}`, null);
+    if (result.commitError) noteCommit(name, "deleted", result.commitError);
+    if (selected === name) inspect(null);
+    setMessage(`Deleted ${name}`);
+  } catch (e) {
+    setMessage(`Deleting ${name}: ${e}`, true);
+  }
+  await refreshFiles();
+}
 
 fileList.addEventListener("dblclick", (e) => {
   const entry = entryFor(rowName(e));

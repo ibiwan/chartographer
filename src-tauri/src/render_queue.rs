@@ -10,7 +10,10 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-use chartographer_render::{Renderer, markdown};
+use chartographer_corpus::Corpus;
+use chartographer_render::Renderer;
+
+use crate::compose::Composer;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -28,6 +31,10 @@ pub struct Job {
     pub text: String,
     /// The corpus's math prelude, or why it could not be read.
     pub prelude: Result<String, String>,
+    /// Where embedded ids are looked up (documents only).
+    pub corpus: Option<Corpus>,
+    /// The id of the file being rendered, so it cannot embed itself.
+    pub id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,7 +129,17 @@ pub fn render_safely(renderer: &Renderer, job: Job) -> RenderResult {
 
 fn render(renderer: &Renderer, job: Job) -> RenderResult {
     if let JobKind::Document = job.kind {
-        return RenderResult::Document { seq: job.seq, html: markdown::to_html(&job.text) };
+        let Some(corpus) = &job.corpus else {
+            let errors = vec![ErrorInfo { message: "no corpus is open".into(), start: None, end: None }];
+            return RenderResult::Err { seq: job.seq, errors };
+        };
+        return match Composer::new(renderer, corpus, &job.prelude, job.id) {
+            Ok(mut composer) => RenderResult::Document { seq: job.seq, html: composer.document(&job.text) },
+            Err(e) => {
+                let message = format!("could not list the corpus for embeds: {e}");
+                RenderResult::Err { seq: job.seq, errors: vec![ErrorInfo { message, start: None, end: None }] }
+            }
+        };
     }
     let prelude = match &job.prelude {
         Ok(p) => p,
@@ -161,7 +178,7 @@ mod tests {
         for seq in 1..=5 {
             for window in ["a", "b"] {
                 let text = format!("x^{seq}");
-                queue.submit(window, Job { seq, kind: JobKind::Formula, text, prelude: Ok(String::new()) });
+                queue.submit(window, Job { seq, kind: JobKind::Formula, text, prelude: Ok(String::new()), corpus: None, id: None });
             }
         }
         let worker = queue.clone();

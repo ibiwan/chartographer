@@ -1,0 +1,180 @@
+//! Embedding snippets in Markdown documents by id: `![alt](id)`.
+//!
+//! Each embedded snippet is rendered on its own and its finished HTML placed
+//! as a block, so nothing in it can change the formatting around it. A
+//! reference that cannot be shown (no such id, two files with one id, a
+//! circular reference, a render error) becomes a visible placeholder saying
+//! why, and the rest of the document still renders.
+
+use std::collections::HashMap;
+
+use chartographer_corpus::{Corpus, Kind, is_id};
+use chartographer_render::{Renderer, markdown};
+use markdown::escape;
+
+pub struct Composer<'a> {
+    renderer: &'a Renderer,
+    corpus: &'a Corpus,
+    /// The math prelude, or why it could not be read.
+    prelude: &'a Result<String, String>,
+    /// File names by id (more than one is an error to show).
+    by_id: HashMap<String, Vec<(String, Kind)>>,
+    /// Ids being rendered, outermost first, to catch circular references.
+    stack: Vec<String>,
+}
+
+impl<'a> Composer<'a> {
+    /// `top` is the id of the document being rendered, if it has one.
+    pub fn new(
+        renderer: &'a Renderer,
+        corpus: &'a Corpus,
+        prelude: &'a Result<String, String>,
+        top: Option<String>,
+    ) -> Result<Self, String> {
+        let mut by_id: HashMap<String, Vec<(String, Kind)>> = HashMap::new();
+        for entry in corpus.list().map_err(|e| e.to_string())? {
+            if let Some(parsed) = entry.parsed {
+                by_id.entry(parsed.id).or_default().push((entry.name, entry.kind));
+            }
+        }
+        Ok(Self { renderer, corpus, prelude, by_id, stack: top.into_iter().collect() })
+    }
+
+    /// Render a Markdown document, with its embeds.
+    pub fn document(&mut self, text: &str) -> String {
+        markdown::to_html_with(text, &mut |target, alt| self.embed(target, alt))
+    }
+
+    /// The HTML for one `![alt](target)`, or `None` if the target is not an id
+    /// (an ordinary image).
+    fn embed(&mut self, target: &str, alt: &str) -> Option<String> {
+        let id = target.trim();
+        if !is_id(id) {
+            return None;
+        }
+        Some(self.snippet(id, alt).unwrap_or_else(|why| placeholder(id, alt, &why)))
+    }
+
+    fn snippet(&mut self, id: &str, alt: &str) -> Result<String, String> {
+        let (name, kind) = match self.by_id.get(id).map(Vec::as_slice) {
+            None | Some([]) => return Err("no file has this id".into()),
+            Some([one]) => one.clone(),
+            Some(many) => {
+                let names: Vec<&str> = many.iter().map(|(n, _)| n.as_str()).collect();
+                return Err(format!("{} files have this id: {}", many.len(), names.join(", ")));
+            }
+        };
+        if self.stack.iter().any(|s| s == id) {
+            let mut path = self.stack.clone();
+            path.push(id.to_owned());
+            return Err(format!("circular reference: {}", path.join(" → ")));
+        }
+        let text = self.corpus.read(&name).map_err(|e| e.to_string())?;
+        let body = match kind {
+            Kind::Formula => {
+                let prelude = self.prelude.as_ref().map_err(|e| format!("math prelude: {e}"))?;
+                let r = self.renderer.render_math(prelude, &text).map_err(|diags| {
+                    diags.first().map_or("could not render".into(), |d| d.message.clone())
+                })?;
+                format!(
+                    "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"{}\">\
+                     <img alt=\"{}\" src=\"{}\"></picture>",
+                    svg_url(&r.dark),
+                    escape(alt),
+                    svg_url(&r.light),
+                )
+            }
+            Kind::Document => {
+                self.stack.push(id.to_owned());
+                let html = self.document(&text);
+                self.stack.pop();
+                html
+            }
+            Kind::Text => format!("<pre>{}</pre>", escape(&text)),
+            Kind::Settings | Kind::Other => return Err(format!("{name} cannot be embedded")),
+        };
+        let class = match kind {
+            Kind::Formula => "formula",
+            Kind::Document => "document",
+            _ => "text",
+        };
+        Ok(format!(
+            "<div class=\"embed {class}\" data-id=\"{id}\" title=\"{}\">{body}</div>",
+            escape(if alt.is_empty() { id } else { alt })
+        ))
+    }
+}
+
+fn placeholder(id: &str, alt: &str, why: &str) -> String {
+    let label = if alt.is_empty() { id.to_owned() } else { format!("{alt} ({id})") };
+    format!(
+        "<div class=\"embed embed-error\" data-id=\"{id}\" title=\"{}\">⚠ {}: {}</div>",
+        escape(why),
+        escape(&label),
+        escape(why)
+    )
+}
+
+/// A data URL for an SVG, safe inside a double-quoted attribute and a srcset.
+fn svg_url(svg: &str) -> String {
+    let mut out = String::from("data:image/svg+xml;charset=utf-8,");
+    for b in svg.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~/:=;".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn render(files: &[(&str, &str)], top: Option<&str>, text: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let corpus = Corpus::init(dir.path()).unwrap();
+        for (name, body) in files {
+            fs::write(dir.path().join(name), body).unwrap();
+        }
+        let renderer = Renderer::new();
+        let prelude = Ok("#let zed = $z$".to_owned());
+        Composer::new(&renderer, &corpus, &prelude, top.map(str::to_owned)).unwrap().document(text)
+    }
+
+    #[test]
+    fn embeds_each_kind() {
+        let html = render(
+            &[("aaaaa1 [x].typ", "zed^2"), ("bbbbb2.md", "inner *em*"), ("ccccc3.txt", "a < b")],
+            None,
+            "![square](aaaaa1)\n\n![](bbbbb2)\n\n![](ccccc3)\n\n![cat](cat.png)\n",
+        );
+        assert!(html.contains(r#"<div class="embed formula" data-id="aaaaa1" title="square"><picture>"#), "{html}");
+        assert!(html.contains("data:image/svg+xml;charset=utf-8,%3Csvg"));
+        assert!(html.contains(r#"<div class="embed document" data-id="bbbbb2" title="bbbbb2"><p>inner <em>em</em></p>"#));
+        assert!(html.contains("<pre>a &lt; b</pre>"));
+        assert!(html.contains(r#"<img src="cat.png" alt="cat" />"#));
+    }
+
+    #[test]
+    fn problems_become_placeholders() {
+        let html = render(
+            &[
+                ("aaaaa1.md", "![](bbbbb2)"),
+                ("bbbbb2.md", "![](aaaaa1)"),
+                ("ddddd4 [one].md", ""),
+                ("ddddd4 [two].md", ""),
+                ("eeeee5.typ", "undefinedname"),
+            ],
+            Some("aaaaa1"),
+            "![](bbbbb2)\n\n![missing](zzzzz9)\n\n![](ddddd4)\n\n![](eeeee5)\n\nstill here\n",
+        );
+        assert!(html.contains("circular reference: aaaaa1 → bbbbb2 → aaaaa1"), "{html}");
+        assert!(html.contains("⚠ missing (zzzzz9): no file has this id"));
+        assert!(html.contains("2 files have this id: ddddd4 [one].md, ddddd4 [two].md"));
+        assert!(html.contains("unknown variable: undefinedname"));
+        assert!(html.contains("<p>still here</p>"));
+    }
+}

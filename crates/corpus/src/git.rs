@@ -16,6 +16,7 @@ pub enum Change {
     Created,
     Saved,
     EditedTags,
+    Deleted,
 }
 
 /// Why a commit did not happen.
@@ -37,6 +38,7 @@ pub fn message(change: Change, label: &str) -> String {
         Change::Created => format!("created {label}"),
         Change::Saved => format!("saved changes to {label}"),
         Change::EditedTags => format!("edited tags on {label}"),
+        Change::Deleted => format!("deleted {label}"),
     }
 }
 
@@ -169,6 +171,7 @@ mod tests {
         assert_eq!(message(Change::Saved, "10r28h"), "saved changes to 10r28h");
         assert_eq!(message(Change::Saved, "notes.txt"), "saved changes to notes.txt");
         assert_eq!(message(Change::EditedTags, "10r28h"), "edited tags on 10r28h");
+        assert_eq!(message(Change::Deleted, "10r28h"), "deleted 10r28h");
     }
 
     #[test]
@@ -275,6 +278,24 @@ mod tests {
         );
         let tracked = run(root, &["ls-files"]).unwrap();
         assert_eq!(tracked.trim(), format!("{id} [notes].txt"));
+    }
+
+    #[test]
+    fn deletes_after_keeping_the_last_contents() {
+        let dir = repo();
+        let root = dir.path();
+        let corpus = crate::Corpus::init(root).unwrap();
+        fs::write(root.join("a [x].md"), "first").unwrap();
+        corpus.commit("a [x].md", Change::Created).unwrap();
+        fs::write(root.join("a [x].md"), "unsaved in git").unwrap();
+        // What the app does: commit what is there, then the removal.
+        assert!(corpus.commit("a [x].md", Change::Saved).unwrap());
+        corpus.remove("a [x].md").unwrap();
+        assert!(corpus.commit("a [x].md", Change::Deleted).unwrap());
+        assert_eq!(log(root), ["deleted a [x].md", "saved changes to a [x].md", "created a [x].md"]);
+        assert_eq!(run(root, &["show", "HEAD~1:a [x].md"]).unwrap(), "unsaved in git");
+        assert!(run(root, &["ls-files"]).unwrap().trim().is_empty());
+        assert!(corpus.remove("../outside").is_err());
     }
 
     #[test]
