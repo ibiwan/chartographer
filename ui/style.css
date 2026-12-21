@@ -263,6 +263,13 @@ button:disabled { opacity: 0.45; cursor: default; }
 /* Drawings keep their own background, transparent if they have none. */
 .document .embed.graphic { text-align: center; margin: 0.8em 0; }
 .document .embed.graphic img, img.graphic { max-width: 100%; }
+/* Embeds that share a line in the source: equal columns, never wrapped. What is
+   too wide for its column shrinks to fit. */
+.document .embed-row { display: flex; gap: 1.5em; align-items: center; margin: 0.8em 0; }
+.document .embed-row > .embed { flex: 1 1 0; min-width: 0; margin: 0; }
+.document .embed-row img { max-width: 100%; height: auto; }
+/* Prose reads from the top, so columns with any start there. */
+.document .embed-row:has(> .embed.document, > .embed.text) { align-items: flex-start; }
 /* One click on an embed (or its reference) picks it; a double-click opens it. */
 .document .embed { cursor: pointer; border-radius: 3px; }
 .document .embed.picked { outline: 1.5px solid var(--accent); outline-offset: 3px; }
