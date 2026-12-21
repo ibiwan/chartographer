@@ -259,14 +259,6 @@ preview.addEventListener("dblclick", (e) => {
 
 // ================================================================ @@ commands
 
-// Typed in a Markdown document, each creates a new file, embeds it where the
-// command was typed, and opens it. The new file gets this document's tags
-// plus its role, which is also the embed's alt text.
-const COMMANDS = {
-  math: { kind: "formula", role: "equation" },
-  section: { kind: "document", role: "section" },
-  chart: { kind: "graphic", role: "chart" },
-};
 const COMMAND_AT_CARET = new RegExp(`@@(${Object.keys(COMMANDS).join("|")})$`);
 
 function commandAtCaret() {

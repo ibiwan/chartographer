@@ -211,16 +211,31 @@ fn is_content(e: &Event) -> bool {
     }
 }
 
-/// Every image target in a Markdown document, in order (embeds among them),
-/// as the renderer reads them: references in code are not targets.
-pub fn image_targets(src: &str) -> Vec<String> {
+/// The target and alt text of every image in a Markdown document, in order
+/// (embeds among them), as the renderer reads them: not those in code.
+pub fn images(src: &str) -> Vec<(String, String)> {
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
-    Parser::new_ext(src, options)
-        .filter_map(|event| match event {
-            Event::Start(Tag::Image { dest_url, .. }) => Some(dest_url.trim().to_owned()),
-            _ => None,
-        })
-        .collect()
+    let mut images: Vec<(String, String)> = vec![];
+    // Images being read, outermost first, as an alt text can hold an image.
+    let mut open: Vec<usize> = vec![];
+    for event in Parser::new_ext(src, options) {
+        match event {
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                open.push(images.len());
+                images.push((dest_url.trim().to_owned(), String::new()));
+            }
+            Event::End(TagEnd::Image) => {
+                open.pop();
+            }
+            Event::Text(t) | Event::Code(t) => {
+                for &i in &open {
+                    images[i].1.push_str(&t);
+                }
+            }
+            _ => {}
+        }
+    }
+    images
 }
 
 /// Drop line breaks and spaces left at either end by a split.
@@ -338,9 +353,10 @@ mod tests {
     }
 
     #[test]
-    fn finds_image_targets_outside_code() {
-        let src = "![a](abc123) and ![b]( abc123 )\n\n`![c](zzz999)`\n\n    ![d](yyy888)\n\n- ![e](cat.png)\n";
-        assert_eq!(image_targets(src), ["abc123", "abc123", "cat.png"]);
+    fn finds_images_outside_code() {
+        let src = "![a *b*](abc123) and ![b]( abc123 )\n\n`![c](zzz999)`\n\n    ![d](yyy888)\n\n- ![e](cat.png)\n";
+        let want = [("abc123", "a b"), ("abc123", "b"), ("cat.png", "e")];
+        assert_eq!(images(src), want.map(|(target, alt)| (target.to_owned(), alt.to_owned())));
     }
 
     #[test]

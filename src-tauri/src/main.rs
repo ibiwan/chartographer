@@ -83,24 +83,33 @@ struct FileView {
     /// tell when contents changed.
     modified: u64,
     /// For a document: the ids it embeds, each once, in order of appearance.
-    embeds: Vec<String>,
+    embeds: Vec<EmbedView>,
     /// Set when a document could not be read, so its embeds are unknown.
     embeds_error: Option<String>,
 }
 
+/// An id a document embeds, with the alt text of each place it does.
+#[derive(Serialize)]
+struct EmbedView {
+    id: String,
+    alts: Vec<String>,
+}
+
 /// The ids a document embeds, each once, in order of appearance.
-fn embeds(corpus: &Corpus, entry: &Entry) -> Result<Vec<String>, String> {
+fn embeds(corpus: &Corpus, entry: &Entry) -> Result<Vec<EmbedView>, String> {
     if entry.kind != Kind::Document {
         return Ok(vec![]);
     }
     let text = corpus.read(&entry.name).map_err(|e| e.to_string())?;
-    let mut ids: Vec<String> = vec![];
-    for target in markdown::image_targets(&text) {
-        if is_id(&target) && !ids.contains(&target) {
-            ids.push(target);
+    let mut embeds: Vec<EmbedView> = vec![];
+    for (id, alt) in markdown::images(&text) {
+        match embeds.iter_mut().find(|e| e.id == id) {
+            Some(embed) => embed.alts.push(alt),
+            None if is_id(&id) => embeds.push(EmbedView { id, alts: vec![alt] }),
+            None => {}
         }
     }
-    Ok(ids)
+    Ok(embeds)
 }
 
 /// The corpus's files with their commit state, as `git status` reports it.
@@ -680,7 +689,7 @@ fn referenced_by(name: String, current: State<'_, Current>) -> Result<Referenced
         }
         match corpus.read(&entry.name) {
             Ok(text) => {
-                let count = markdown::image_targets(&text).iter().filter(|t| **t == id).count();
+                let count = markdown::images(&text).iter().filter(|(target, _)| *target == id).count();
                 if count > 0 {
                     callers.push(Caller { entry, count });
                 }

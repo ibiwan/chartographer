@@ -85,6 +85,15 @@ function onClose(mayClose) {
     .catch((e) => setProblem("close", `Closing the window will not save first: ${e}`));
 }
 
+// The @@ commands. Typed in a Markdown document, each creates a new file, embeds
+// it where the command was typed, and opens it. The new file gets that
+// document's tags plus its role, which is also the embed's alt text.
+const COMMANDS = {
+  math: { kind: "formula", role: "equation" },
+  section: { kind: "document", role: "section" },
+  chart: { kind: "graphic", role: "chart" },
+};
+
 function confirmAction(text, title, okLabel) {
   return window.__TAURI__.dialog.ask(text, { title, kind: "warning", okLabel, cancelLabel: "Cancel" });
 }

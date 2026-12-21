@@ -31,7 +31,7 @@ function treeRows(files, collapsed) {
   }
   // A reference to an id two files share cannot be followed, as when rendering.
   const target = (id) => (byId.get(id)?.length === 1 ? byId.get(id)[0] : null);
-  const targets = (f) => f.embeds.map(target).filter(Boolean);
+  const targets = (f) => f.embeds.map((e) => target(e.id)).filter(Boolean);
 
   const callers = new Map(snippets.map((f) => [f, []]));
   for (const f of snippets) for (const t of targets(f)) callers.get(t).push(f);
@@ -85,7 +85,7 @@ function treeRows(files, collapsed) {
         expandable: false, open: false, id, problem: text,
       });
     if (f.embedsError != null) problem(null, `Could not read what it embeds: ${f.embedsError}`);
-    for (const id of f.embeds) {
+    for (const { id } of f.embeds) {
       const to = target(id);
       if (to) add(to, row, [...above, f]);
       else problem(id, byId.has(id) ? `${byId.get(id).length} files have this id` : "no file has this id");

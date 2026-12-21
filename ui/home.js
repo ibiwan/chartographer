@@ -880,6 +880,7 @@ function editInPlace(el, name, original, hint) {
       return;
     }
     input.disabled = true;
+    if (original != null && tag !== "") return void renameTag(name, original, tag);
     editTags(name, (tags) => {
       const rest = original == null ? tags : tags.filter((t) => t !== original);
       return tag === "" ? rest : [...rest, tag];
@@ -981,13 +982,28 @@ on("rename-tag", async ({ id, from, to }) => {
     return;
   }
   if (untagged) {
-    await editTags(file.name, () => [tag]);
-    setMessage(`Tagged ${id} "${tag}"`);
+    if (await editTags(file.name, () => [tag])) setMessage(`Tagged ${id} "${tag}"`);
   } else {
-    await editTags(file.name, (ts) => ts.map((t) => (t === old ? tag : t)));
-    setMessage(`Renamed the tag "${old}" to "${tag}" on ${id}`);
+    await renameTag(file.name, old, tag);
   }
 });
+
+// Roles the @@ commands give: placeholders, until the user names the thing.
+const DEFAULT_TAGS = Object.values(COMMANDS).map((c) => c.role);
+
+// Rename a tag on a file. A default tag is a placeholder, so naming it also
+// renames it on the embedded files that inherited it (see inherit.js).
+async function renameTag(name, from, to) {
+  if (!(await editTags(name, (tags) => tags.map((t) => (t === from ? to : t))))) return;
+  const file = entryFor(currentName(name));
+  if (!file?.parsed) return;
+  const heirs = DEFAULT_TAGS.includes(from) ? inheritedRenames(files, file.name, from, to) : [];
+  let failed = 0;
+  for (const heir of heirs) if (!(await editTags(heir.name, () => heir.tags))) failed += 1;
+  if (failed > 0) return; // the message says what went wrong
+  const also = heirs.length === 0 ? "" : ` and ${heirs.length} file${heirs.length === 1 ? "" : "s"} that inherited it`;
+  setMessage(`Renamed the tag "${from}" to "${to}" on ${file.parsed.id}${also}`);
+}
 
 function flash(el) {
   el.classList.remove("flash");
@@ -997,16 +1013,21 @@ function flash(el) {
 
 // Change a file's tags: if it is open, save it first (its own commit), then
 // rename and commit the rename. Edits run one after another, each on the
-// file's latest name and tags.
+// file's latest name and tags. Resolves to whether it worked; if not, a message
+// says why.
 function editTags(name, change) {
-  tagOps = tagOps.then(async () => {
+  const op = tagOps.then(async () => {
     const doc = documentFor(currentName(name));
     if (doc) await saveDocument(doc);
     const current = currentName(name);
     const entry = entryFor(current);
-    if (!entry?.parsed) return;
+    if (!entry?.parsed) {
+      setMessage(`Editing the tags of ${current}: it is no longer in the corpus`, true);
+      return false;
+    }
     const tags = change(entry.parsed.tags.map(tagText));
     let renamed = false;
+    let worked = true;
     try {
       const { entry: next, commitError } = await invoke("retag_file", { name: current, tags });
       if (next.name !== current) {
@@ -1015,13 +1036,16 @@ function editTags(name, change) {
         noteCommit(next.name, { change: "tags", from }, commitError);
       }
     } catch (e) {
+      worked = false;
       setMessage(`Editing the tags of ${current}: ${e}`, true);
     }
     await refreshFiles();
     // A rename re-renders the inspector by itself; otherwise restore it.
     if (!renamed) renderInspector(selected);
+    return worked;
   });
-  return tagOps;
+  tagOps = op;
+  return op;
 }
 
 function heading(text) {
