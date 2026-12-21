@@ -18,6 +18,8 @@ const EXT = { formula: "typ", document: "md", text: "txt", graphic: "svg" };
 let files = [];            // listing from the backend (with commit state)
 let tagStats = null;       // tag frequencies across the corpus
 let selected = null;       // name of the highlighted file
+let selectedKey = null;    // which of its rows was picked (a file can have several)
+let rows = [];             // the file list's rows as drawn, from tree.js
 let documents = [];        // open document windows: { label, name, dirty }
 // Commits made from this window that failed: name -> "created" | "corpus", or
 // for a rename { change: "tags" | "moved" | "imported", from }. Retried
@@ -68,7 +70,12 @@ function newMark() {
 function updateStatus() {
   for (const li of fileList.children) {
     if (!li.dataset.name) continue;
-    li.classList.toggle("selected", li.dataset.name === selected);
+    // The picked row, and the file's other places in the tree more faintly.
+    const isSelected = li.dataset.name === selected;
+    const isPicked = isSelected && li.dataset.key === selectedKey;
+    li.classList.toggle("selected", isPicked);
+    li.classList.toggle("also-selected", isSelected && !isPicked);
+    li.setAttribute("aria-selected", String(isPicked));
     li.classList.toggle("open", documentFor(li.dataset.name) != null);
     applyMark(li, li.dataset.name);
   }
@@ -278,6 +285,7 @@ function showCorpus(corpus) {
   clearProblems();
   selected = null;
   files = [];
+  loadCollapsed(corpus.root);
   noteListing(corpus);
   inspect(null);
   if (corpus.commitError) noteCommit(corpus.marker, "corpus", corpus.commitError);
@@ -371,19 +379,139 @@ function setFiles(entries) {
   if (files.length > 0 && JSON.stringify(entries) === JSON.stringify(files)) return updateStatus();
   files = entries;
   tagStats = computeTagStats(files);
-  fileList.replaceChildren();
+  drawFiles();
+}
+
+// ---- tree or flat list
+
+const treeToggle = $("tree-toggle");
+const VIEW_KEY = "files-view";
+let treeView = localStorage.getItem(VIEW_KEY) !== "flat";
+let corpusRoot = "";
+let collapsed = new Set(); // keys of closed rows; everything else is open
+
+const collapsedKey = () => `files-collapsed:${corpusRoot}`;
+
+function loadCollapsed(root) {
+  corpusRoot = root;
+  try {
+    collapsed = new Set(JSON.parse(localStorage.getItem(collapsedKey()) ?? "[]"));
+  } catch {
+    collapsed = new Set(); // unreadable: only which rows were closed is lost
+  }
+}
+
+function setCollapsed(key, closed) {
+  if (closed) collapsed.add(key);
+  else collapsed.delete(key);
+  localStorage.setItem(collapsedKey(), JSON.stringify([...collapsed]));
+}
+
+treeToggle.setAttribute("aria-pressed", String(treeView));
+treeToggle.addEventListener("click", () => {
+  treeView = !treeView;
+  localStorage.setItem(VIEW_KEY, treeView ? "tree" : "flat");
+  treeToggle.setAttribute("aria-pressed", String(treeView));
+  drawFiles();
+  showSelectedRow();
+});
+
+function drawFiles() {
+  const top = fileList.scrollTop;
+  rows = treeView ? treeRows(files, collapsed) : flatRows(files);
   if (files.length === 0) {
     const li = document.createElement("li");
     li.className = "empty";
     li.textContent = "No files yet.";
-    fileList.append(li);
+    fileList.replaceChildren(li);
     return;
   }
-  for (const entry of files) fileList.append(fileRow(entry));
+  fileList.replaceChildren(...rows.map(treeRow));
+  fileList.scrollTop = top;
+  pickRow();
   updateStatus();
 }
 
-function fileRow(entry) {
+// Settle which row stands for the selected file: the one last picked if it is
+// still there, else the file's first.
+function pickRow() {
+  const mine = rows.filter((r) => r.entry && r.entry.name === selected);
+  if (!mine.some((r) => r.key === selectedKey)) selectedKey = mine[0]?.key ?? null;
+}
+
+// Open whatever hides the selected file, if none of its rows are showing.
+function revealSelected() {
+  if (!selected || !entryFor(selected) || rows.some((r) => r.entry?.name === selected)) return;
+  const row = treeRows(files, new Set()).find((r) => r.entry?.name === selected);
+  if (!row) return;
+  for (const key of row.ancestors) setCollapsed(key, false);
+  drawFiles();
+}
+
+function showSelectedRow() {
+  fileList.querySelector("li.selected")?.scrollIntoView({ block: "nearest" });
+}
+
+// Close or open a row. Closing one above the picked row picks it instead, so
+// the selection never disappears.
+function toggleRow(row, closed) {
+  setCollapsed(row.key, closed);
+  const picked = rows.find((r) => r.key === selectedKey);
+  const swallowed = closed && picked?.ancestors.includes(row.key);
+  drawFiles();
+  if (swallowed && row.entry) inspect(row.entry.name, row.key);
+}
+
+// One row of the list: a file, a reference with no file, or a group heading.
+function treeRow(row) {
+  let li;
+  if (row.entry) {
+    li = fileRow(row.entry, row.hiddenTags);
+  } else {
+    li = document.createElement("li");
+    li.classList.add(row.group ? "group" : "broken");
+    li.append(newMark());
+    const label = document.createElement("span");
+    label.className = "label";
+    label.textContent = row.group ?? row.problem;
+    if (row.id) {
+      const id = document.createElement("span");
+      id.className = "id";
+      id.textContent = row.id;
+      li.append(id);
+    }
+    li.append(label);
+    li.title = row.group ? "Files that embed nothing and that nothing embeds" : [row.id, row.problem].filter(Boolean).join(": ");
+  }
+  li.dataset.key = row.key;
+  li.setAttribute("role", "treeitem");
+  li.setAttribute("aria-level", String(row.depth + 1));
+  if (treeView && row.entry?.kind !== "settings") {
+    li.style.paddingLeft = `${4 + row.depth * 14}px`;
+    const twist = document.createElement("span");
+    twist.className = "twist";
+    if (row.expandable) {
+      twist.classList.add("on");
+      twist.textContent = row.open ? "▾" : "▸";
+      li.setAttribute("aria-expanded", String(row.open));
+    }
+    li.prepend(twist);
+  }
+  const ext = li.querySelector(".ext");
+  const badge = (text, title) => {
+    const span = document.createElement("span");
+    span.className = "count";
+    span.textContent = text;
+    span.title = title;
+    ext.before(span);
+  };
+  if (row.loop) badge("↺", "Circular reference: this file is already above, so it stops here");
+  if (row.callers > 1) badge(`×${row.callers}`, `Embedded by ${row.callers} documents`);
+  return li;
+}
+
+// `hidden` holds tags not to repeat, as text: those the parent row's file has.
+function fileRow(entry, hidden = null) {
   const li = document.createElement("li");
   li.dataset.name = entry.name;
   li.title = entry.name;
@@ -406,7 +534,9 @@ function fileRow(entry) {
     // Tags clip at the row's edge; the type label after them stays visible.
     const tags = document.createElement("span");
     tags.className = "tags";
-    for (const tag of sortedTags(entry.parsed.tags)) tags.append(pill(tagText(tag)));
+    for (const tag of sortedTags(entry.parsed.tags)) {
+      if (!hidden?.has(tagText(tag))) tags.append(pill(tagText(tag)));
+    }
     li.append(id, tags);
   } else {
     const n = document.createElement("span");
@@ -424,12 +554,16 @@ function fileRow(entry) {
 
 const rowName = (e) => e.target.closest("li[data-name]")?.dataset.name;
 const entryFor = (name) => files.find((f) => f.name === name);
+const rowFor = (e) => rows.find((r) => r.key === e.target.closest("li")?.dataset.key);
+const onTwist = (e) => e.target.closest(".twist.on") != null;
 
-// Clicking a file inspects it; clicking empty space deselects.
+// Clicking a file inspects it; its triangle (or a group's heading) opens and
+// closes it; clicking empty space deselects.
 fileList.addEventListener("click", (e) => {
-  const name = rowName(e);
-  if (name) inspect(name);
-  else inspect(null);
+  const row = rowFor(e);
+  if (row?.expandable && (onTwist(e) || row.group)) toggleRow(row, row.open);
+  else if (row?.entry) inspect(row.entry.name, row.key);
+  else if (!row) inspect(null);
 });
 
 // Right-click: select the file and show its menu (Open, Show in Finder,
@@ -438,7 +572,7 @@ fileList.addEventListener("contextmenu", (e) => {
   e.preventDefault();
   const name = rowName(e);
   if (!name) return;
-  inspect(name);
+  inspect(name, rowFor(e)?.key);
   invoke("file_menu", { name }).catch((err) => setMessage(`File menu: ${err}`, true));
 });
 
@@ -487,20 +621,37 @@ async function deleteFile(entry) {
 }
 
 fileList.addEventListener("dblclick", (e) => {
+  if (onTwist(e)) return;
   const entry = entryFor(rowName(e));
   if (entry) openDocument(entry);
 });
 
-// Arrow keys move the selection (and the inspector follows); Enter opens.
+// Up and Down move the selection (and the inspector follows); Right opens a
+// row, then goes into it; Left closes it, then goes to its parent; Enter opens
+// the file.
 fileList.addEventListener("keydown", (e) => {
-  const names = files.map((f) => f.name);
-  if (names.length === 0) return;
-  const i = names.indexOf(selected);
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const stops = rows.filter((r) => r.entry);
+  if (stops.length === 0) return;
+  const i = stops.findIndex((r) => r.key === selectedKey && r.entry.name === selected);
+  const row = stops[i];
+  const go = (to) => {
+    if (!to) return;
+    inspect(to.entry.name, to.key);
+    showSelectedRow();
+  };
   if (e.key === "ArrowDown" || e.key === "ArrowUp") {
     e.preventDefault();
-    const next = e.key === "ArrowDown" ? Math.min(i + 1, names.length - 1) : Math.max(i - 1, 0);
-    inspect(names[i < 0 ? 0 : next]);
-    fileList.querySelector("li.selected")?.scrollIntoView({ block: "nearest" });
+    const next = e.key === "ArrowDown" ? Math.min(i + 1, stops.length - 1) : Math.max(i - 1, 0);
+    go(stops[i < 0 ? 0 : next]);
+  } else if (e.key === "ArrowRight" && row) {
+    e.preventDefault();
+    if (row.expandable && !row.open) toggleRow(row, false);
+    else if (row.expandable) go(stops.find((r) => r.ancestors.at(-1) === row.key));
+  } else if (e.key === "ArrowLeft" && row) {
+    e.preventDefault();
+    if (row.expandable && row.open) toggleRow(row, true);
+    else go(stops.find((r) => r.key === row.ancestors.at(-1)));
   } else if (e.key === "Enter" && selected) {
     e.preventDefault();
     const entry = entryFor(selected);
@@ -522,8 +673,12 @@ async function createFile(kind) {
 
 // ================================================================ inspector
 
-function inspect(name) {
+// `key` says which of the file's rows was picked, when one was.
+function inspect(name, key = null) {
   selected = name;
+  if (key) selectedKey = key;
+  revealSelected();
+  pickRow();
   updateStatus();
   renderInspector(name);
 }

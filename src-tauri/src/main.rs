@@ -7,7 +7,7 @@ mod render_queue;
 use std::sync::{Arc, Mutex};
 
 use chartographer_corpus::git::Change;
-use chartographer_corpus::{Corpus, Entry, Import, Kind, MARKER, Peek};
+use chartographer_corpus::{Corpus, Entry, Import, Kind, MARKER, Peek, is_id};
 use chartographer_render::{Renderer, markdown};
 use documents::{Claim, Documents, OpenDocument};
 use render_queue::{Job, JobKind, RenderQueue, RenderResult};
@@ -81,6 +81,25 @@ struct FileView {
     /// Last modified, in milliseconds since 1970 (0 if unknown), so the UI can
     /// tell when contents changed.
     modified: u64,
+    /// For a document: the ids it embeds, each once, in order of appearance.
+    embeds: Vec<String>,
+    /// Set when a document could not be read, so its embeds are unknown.
+    embeds_error: Option<String>,
+}
+
+/// The ids a document embeds, each once, in order of appearance.
+fn embeds(corpus: &Corpus, entry: &Entry) -> Result<Vec<String>, String> {
+    if entry.kind != Kind::Document {
+        return Ok(vec![]);
+    }
+    let text = corpus.read(&entry.name).map_err(|e| e.to_string())?;
+    let mut ids: Vec<String> = vec![];
+    for target in markdown::image_targets(&text) {
+        if is_id(&target) && !ids.contains(&target) {
+            ids.push(target);
+        }
+    }
+    Ok(ids)
 }
 
 /// The corpus's files with their commit state, as `git status` reports it.
@@ -122,7 +141,11 @@ fn listing(app: &AppHandle, corpus: &Corpus) -> Result<Listing, String> {
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_millis() as u64);
-            FileView { entry, uncommitted, modified }
+            let (embeds, embeds_error) = match embeds(corpus, &entry) {
+                Ok(ids) => (ids, None),
+                Err(e) => (vec![], Some(e)),
+            };
+            FileView { entry, uncommitted, modified, embeds, embeds_error }
         })
         .collect();
     Ok(Listing { files, git_error, imports })

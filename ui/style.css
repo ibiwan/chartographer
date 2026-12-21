@@ -89,6 +89,7 @@ body.resizing { cursor: col-resize; user-select: none; }
   background: var(--panel);
   cursor: pointer;
 }
+.pane-head button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .pane-head button:hover, .file-actions button:hover:not(:disabled) { background: var(--hover); }
 button:disabled { opacity: 0.45; cursor: default; }
 
@@ -120,6 +121,13 @@ button:disabled { opacity: 0.45; cursor: default; }
 }
 .file-list li:hover { background: var(--hover); }
 .file-list li.selected { background: var(--select); }
+/* The selected file's other places in the tree. */
+.file-list li.also-selected { background: color-mix(in srgb, var(--select) 50%, transparent); }
+.file-list .twist { flex: none; width: 14px; margin-right: -4px; text-align: center; color: var(--muted); }
+.file-list .twist.on:hover { color: var(--fg); }
+.file-list li.broken { color: var(--error); }
+.file-list li.broken .label { overflow: hidden; text-overflow: ellipsis; }
+.file-list li.group { color: var(--muted); margin-top: 6px; border-top: 1px solid var(--line); font-size: 11px; }
 .file-list:focus-visible li.selected { outline: 1px solid var(--accent); outline-offset: -1px; }
 .file-list li.open .id { color: var(--accent); }
 .file-list .id { font: 12px ui-monospace, "SF Mono", Menlo, Consolas, monospace; }

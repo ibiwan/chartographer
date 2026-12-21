@@ -12,13 +12,15 @@
     <section class="files" aria-label="Corpus files">
       <header class="pane-head">
         <span id="corpus-name" class="title muted">No corpus</span>
+        <button id="tree-toggle" type="button" aria-pressed="true"
+          title="Show files under the documents that embed them">Tree</button>
         <button id="open-corpus" type="button">Open…</button>
       </header>
       <div class="file-actions">
         <button id="new-formula" type="button" disabled>+ Formula</button>
         <button id="new-document" type="button" disabled>+ Document</button>
       </div>
-      <ul id="file-list" class="file-list" role="listbox" aria-label="Files" tabindex="0"></ul>
+      <ul id="file-list" class="file-list" role="tree" aria-label="Files" tabindex="0"></ul>
       <div id="splitter" class="splitter" role="separator" aria-orientation="vertical"
         aria-label="Resize the file list" title="Drag to resize; double-click for half the window"></div>
     </section>
@@ -33,6 +35,7 @@
   </main>
 
   <script src="common.js"></script>
+  <script src="tree.js"></script>
   <script src="home.js"></script>
 </body>
 </html>
