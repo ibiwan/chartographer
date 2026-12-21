@@ -822,6 +822,10 @@ onFocusChange((focused) => {
   if (focused) refreshFiles();
 });
 on("saved", refreshFiles);
+on("created", ({ name, commitError }) => {
+  noteCommit(name, "created", commitError);
+  refreshFiles();
+});
 
 onClose(() => closeDocuments("Close this corpus?", "Close All"));
 

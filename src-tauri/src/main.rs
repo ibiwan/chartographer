@@ -272,6 +272,15 @@ fn create_file(app: AppHandle, kind: String, current: State<'_, Current>) -> Res
     let corpus = current.get()?;
     let entry = corpus.create(kind).map_err(|e| e.to_string())?;
     let outcome = commit(&corpus, &entry.name, Change::Created);
+    // Documents can create files too (@@math): the home window lists it and
+    // retries a failed commit.
+    #[derive(Serialize, Clone)]
+    #[serde(rename_all = "camelCase")]
+    struct New<'a> {
+        name: &'a str,
+        commit_error: &'a Option<String>,
+    }
+    send(&app, HOME, "created", New { name: &entry.name, commit_error: &outcome.commit_error });
     snippets_changed(&app, None);
     Ok(Created { entry, outcome })
 }

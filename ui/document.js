@@ -131,7 +131,57 @@ on("render", (result) => {
 
 // ================================================================ wiring
 
-editor.addEventListener("input", () => {
+// ================================================================ @@ commands
+
+// Typed in a Markdown document, each creates a new file, embeds it where the
+// command was typed, and opens it.
+const COMMANDS = { math: "formula", section: "document" };
+const COMMAND_AT_CARET = new RegExp(`@@(${Object.keys(COMMANDS).join("|")})$`);
+
+function commandAtCaret() {
+  if (entry?.kind !== "document" || editor.selectionStart !== editor.selectionEnd) return null;
+  const end = editor.selectionStart;
+  const match = COMMAND_AT_CARET.exec(editor.value.slice(Math.max(0, end - 12), end));
+  return match && { kind: COMMANDS[match[1]], text: match[0], start: end - match[0].length };
+}
+
+// Replace a range of the editor's text, keeping the change undoable.
+function replaceText(start, end, text) {
+  editor.focus();
+  editor.setSelectionRange(start, end);
+  if (!document.execCommand("insertText", false, text)) {
+    editor.setRangeText(text, start, end, "end");
+    editor.dispatchEvent(new Event("input"));
+  }
+}
+
+async function runCommand({ kind, text, start }) {
+  let made;
+  try {
+    made = await invoke("create_file", { kind });
+  } catch (e) {
+    return setMessage(`${text}: could not create the file: ${e}`, true);
+  }
+  const { entry: file, commitError } = made;
+  const id = file.parsed?.id ?? file.name;
+  const embed = `![](${id})`;
+  // Typing may have gone on meanwhile: replace the command if it is still
+  // where it was, otherwise insert at the caret.
+  if (editor.value.slice(start, start + text.length) === text) replaceText(start, start + text.length, embed);
+  else replaceText(editor.selectionStart, editor.selectionEnd, embed);
+  if (commitError) setMessage(`Created ${file.name} but did not commit it: ${commitError}`, true);
+  try {
+    await invoke("open_document", { name: file.name });
+  } catch (e) {
+    setMessage(`Created ${file.name} but could not open it: ${e}`, true);
+  }
+}
+
+editor.addEventListener("input", (e) => {
+  // Undo and redo can bring a command's text back; that must not run it again.
+  const typed = !e.isComposing && !e.inputType?.startsWith("history");
+  const command = typed && commandAtCaret();
+  if (command) runCommand(command);
   updateState();
   requestRender();
   clearTimeout(idleTimer);
