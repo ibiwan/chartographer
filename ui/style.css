@@ -266,6 +266,10 @@ button:disabled { opacity: 0.45; cursor: default; }
 
 /* ------------------------------------------------------------ inspector */
 
+.file-list.callers { margin: 0; padding: 0; }
+.file-list .count { color: var(--muted); font-size: 11px; margin-left: auto; padding-right: 6px; }
+.file-list .count + .ext { margin-left: 0; }
+
 .inspector {
   overflow-y: auto;
   padding: 20px 24px;

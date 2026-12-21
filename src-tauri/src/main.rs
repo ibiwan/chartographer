@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use chartographer_corpus::git::Change;
 use chartographer_corpus::{Corpus, Entry, Import, Kind, MARKER, Peek};
-use chartographer_render::Renderer;
+use chartographer_render::{Renderer, markdown};
 use documents::{Claim, Documents, OpenDocument};
 use render_queue::{Job, JobKind, RenderQueue, RenderResult};
 use serde::Serialize;
@@ -606,6 +606,47 @@ fn retag_file(
     Ok(Created { entry, outcome: CommitOutcome { commit_error }, tag_error: None })
 }
 
+/// A document that embeds a file, and how many times.
+#[derive(Serialize)]
+struct Caller {
+    entry: Entry,
+    count: usize,
+}
+
+/// The documents that embed a file (by its id), for the inspector. `None`
+/// when the file has no id, so nothing can embed it. Documents that cannot
+/// be read are listed in `errors`.
+#[derive(Serialize)]
+struct ReferencedBy {
+    callers: Option<Vec<Caller>>,
+    errors: Vec<String>,
+}
+
+#[tauri::command]
+fn referenced_by(name: String, current: State<'_, Current>) -> Result<ReferencedBy, String> {
+    let Some(id) = Corpus::parse_id(&name) else {
+        return Ok(ReferencedBy { callers: None, errors: vec![] });
+    };
+    let corpus = current.get()?;
+    let mut callers = vec![];
+    let mut errors = vec![];
+    for entry in corpus.list().map_err(|e| e.to_string())? {
+        if entry.kind != Kind::Document {
+            continue;
+        }
+        match corpus.read(&entry.name) {
+            Ok(text) => {
+                let count = markdown::image_targets(&text).iter().filter(|t| **t == id).count();
+                if count > 0 {
+                    callers.push(Caller { entry, count });
+                }
+            }
+            Err(e) => errors.push(format!("{}: {e}", entry.name)),
+        }
+    }
+    Ok(ReferencedBy { callers: Some(callers), errors })
+}
+
 /// The start of a file, for the inspector.
 #[tauri::command]
 fn peek_file(name: String, current: State<'_, Current>) -> Result<Peek, String> {
@@ -754,6 +795,7 @@ fn main() {
             reveal_file,
             delete_file,
             peek_file,
+            referenced_by,
             render_preview,
             request_render,
         ])

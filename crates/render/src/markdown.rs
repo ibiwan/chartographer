@@ -97,6 +97,18 @@ pub fn to_html_with(src: &str, embed: &mut dyn FnMut(&str, &str) -> Option<Strin
     html_out
 }
 
+/// Every image target in a Markdown document, in order (embeds among them),
+/// as the renderer reads them: references in code are not targets.
+pub fn image_targets(src: &str) -> Vec<String> {
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
+    Parser::new_ext(src, options)
+        .filter_map(|event| match event {
+            Event::Start(Tag::Image { dest_url, .. }) => Some(dest_url.trim().to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn push_paragraph<'a>(out: &mut Vec<Event<'a>>, inline: Vec<Event<'a>>) {
     out.push(Event::Start(Tag::Paragraph));
     out.extend(trim(inline));
@@ -194,6 +206,12 @@ mod tests {
     #[test]
     fn embeds_outside_paragraphs_stay_in_place() {
         assert_eq!(embeds("- ![x](abc123)\n- two\n"), "<ul>\n<li><div>[x]</div></li>\n<li>two</li>\n</ul>\n");
+    }
+
+    #[test]
+    fn finds_image_targets_outside_code() {
+        let src = "![a](abc123) and ![b]( abc123 )\n\n`![c](zzz999)`\n\n    ![d](yyy888)\n\n- ![e](cat.png)\n";
+        assert_eq!(image_targets(src), ["abc123", "abc123", "cat.png"]);
     }
 
     #[test]

@@ -479,6 +479,7 @@ async function deleteFile(entry) {
     if (result.commitError) noteCommit(name, "deleted", result.commitError);
     if (selected === name) inspect(null);
     setMessage(`Deleted ${name}`);
+    refreshReferencedBy();
   } catch (e) {
     setMessage(`Deleting ${name}: ${e}`, true);
   }
@@ -595,12 +596,18 @@ async function renderInspector(name) {
     renderSlot = document.createElement("div");
     view.append(renderSlot);
   }
+  view.append(heading("Referenced by"));
+  const refsSlot = document.createElement("div");
+  refsSlot.className = "referenced-by";
+  refsSlot.dataset.name = name;
+  view.append(refsSlot);
   view.append(heading("Content"));
   const contentSlot = document.createElement("div");
   view.append(contentSlot);
 
   inspector.replaceChildren(view);
   updateInspectorState();
+  fillReferencedBy(refsSlot);
 
   // Contents: the start of the file on disk.
   let peek;
@@ -645,6 +652,63 @@ async function renderInspector(name) {
     if (my !== inspectSeq) return;
     renderSlot.append(note(`Could not render: ${e}`, true));
   }
+}
+
+// The documents that embed the inspected file, as rows like the file list's:
+// double-click one to open it.
+let refsSeq = 0;
+async function fillReferencedBy(slot) {
+  const my = ++refsSeq;
+  const name = slot.dataset.name;
+  let result;
+  try {
+    result = await invoke("referenced_by", { name });
+  } catch (e) {
+    if (my === refsSeq) slot.replaceChildren(note(`Could not look for references: ${e}`, true));
+    return;
+  }
+  if (my !== refsSeq || !slot.isConnected) return;
+  const { callers, errors } = result;
+  const parts = [];
+  if (callers == null) {
+    parts.push(note("Nothing can embed it: it has no id."));
+  } else if (callers.length === 0) {
+    parts.push(note("No document embeds it."));
+  } else {
+    const list = document.createElement("ul");
+    list.className = "file-list callers";
+    for (const { entry, count } of callers) {
+      const li = fileRow(entry);
+      li.classList.toggle("open", documentFor(entry.name) != null);
+      if (count > 1) {
+        const n = document.createElement("span");
+        n.className = "count";
+        n.textContent = `×${count}`;
+        n.title = `Embeds it ${count} times`;
+        li.querySelector(".ext").before(n);
+      }
+      list.append(li);
+    }
+    // One click highlights a row; moving the inspector would swallow the
+    // second click of a double-click.
+    list.addEventListener("click", (e) => {
+      const caller = rowName(e);
+      for (const li of list.children) li.classList.toggle("selected", li.dataset.name === caller);
+    });
+    list.addEventListener("dblclick", (e) => {
+      const entry = entryFor(rowName(e));
+      if (entry) openDocument(entry);
+    });
+    parts.push(list);
+  }
+  for (const error of errors) parts.push(note(`Could not check ${error}`, true));
+  slot.replaceChildren(...parts);
+}
+
+// A document was saved, created or deleted: who embeds what may have changed.
+function refreshReferencedBy() {
+  const slot = inspector.querySelector(".referenced-by");
+  if (slot) fillReferencedBy(slot);
 }
 
 // ================================================================ tag editing
@@ -905,10 +969,14 @@ newDocument.addEventListener("click", () => createFile("document"));
 onFocusChange((focused) => {
   if (focused) refreshFiles();
 });
-on("saved", refreshFiles);
+on("saved", () => {
+  refreshFiles();
+  refreshReferencedBy();
+});
 on("created", ({ name, commitError }) => {
   noteCommit(name, "created", commitError);
   refreshFiles();
+  refreshReferencedBy();
 });
 
 onClose(() => closeDocuments("Close this corpus?", "Close All"));
