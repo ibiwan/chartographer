@@ -4,11 +4,12 @@ mod compose;
 mod documents;
 mod render_queue;
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use chartographer_corpus::git::Change;
 use chartographer_corpus::{Corpus, Entry, Import, Kind, MARKER, Peek, is_id};
-use chartographer_render::{Renderer, markdown};
+use chartographer_render::{Owner, Renderer, markdown};
 use documents::{Claim, Documents, OpenDocument};
 use render_queue::{Job, JobKind, RenderQueue, RenderResult};
 use serde::Serialize;
@@ -124,6 +125,13 @@ fn listing(app: &AppHandle, corpus: &Corpus) -> Result<Listing, String> {
     // The marker (corpus settings) first, then the snippets.
     let mut entries = vec![corpus.marker_entry()];
     entries.extend(corpus.list().map_err(|e| e.to_string())?);
+    // Forget renders of files and windows that are gone.
+    let labels: HashSet<String> = entries.iter().map(|e| Corpus::label(&e.name)).collect();
+    let docs = app.state::<Documents>();
+    app.state::<Arc<Renderer>>().retain(|owner| match owner {
+        Owner::File(label) => labels.contains(label),
+        Owner::Window(window) => docs.name_of(window).is_some(),
+    });
     let (status, git_error) = match corpus.uncommitted() {
         Ok(status) => (Some(status), None),
         Err(e) => (None, Some(e.to_string())),
@@ -699,6 +707,7 @@ fn prelude(current: &Current) -> Result<String, String> {
 /// background thread so the window stays responsive.
 #[tauri::command]
 async fn render_preview(
+    name: String,
     kind: JobKind,
     text: String,
     renderer: State<'_, Arc<Renderer>>,
@@ -708,7 +717,7 @@ async fn render_preview(
     let prelude = prelude(&current);
     let corpus = current.get().ok();
     tauri::async_runtime::spawn_blocking(move || {
-        render_queue::render_safely(&renderer, Job { seq: 0, kind, text, prelude, corpus, id: None })
+        render_queue::render_safely(&renderer, Job { seq: 0, kind, text, prelude, corpus, id: Corpus::parse_id(&name), owner: Owner::File(Corpus::label(&name)) })
     })
     .await
     .map_err(|e| e.to_string())
@@ -727,7 +736,8 @@ fn request_render(
 ) {
     let corpus = current.get().ok();
     let id = docs.name_of(window.label()).and_then(|name| Corpus::parse_id(&name));
-    queue.submit(window.label(), Job { seq, kind, text, prelude: prelude(&current), corpus, id });
+    let owner = Owner::Window(window.label().to_owned());
+    queue.submit(window.label(), Job { seq, kind, text, prelude: prelude(&current), corpus, id, owner });
 }
 
 /// The standard menu, with Quit going through the home window's close so that
@@ -767,6 +777,8 @@ fn main() {
         .manage(Current(Mutex::new(initial)))
         .manage(StartupError(startup_error))
         .manage(Documents::default())
+        // Here, not in `setup`: the first listing needs it.
+        .manage(Arc::new(Renderer::new()))
         .menu(menu)
         .on_menu_event(|app, event| {
             // "file:<action>:<name>", from the file list's menu.
@@ -799,12 +811,13 @@ fn main() {
                 if app.state::<Documents>().remove(window.label()) {
                     announce_documents(app);
                 }
+                let closed = Owner::Window(window.label().to_owned());
+                app.state::<Arc<Renderer>>().retain(|owner| *owner != closed);
             }
         })
         .setup(|app| {
             let handle = app.handle().clone();
-            let renderer = Arc::new(Renderer::new());
-            app.manage(Arc::clone(&renderer));
+            let renderer = Arc::clone(&app.state::<Arc<Renderer>>());
             let queue = RenderQueue::start(renderer, move |window, result| {
                 send(&handle, window, "render", result);
             });

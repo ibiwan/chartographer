@@ -767,7 +767,7 @@ async function renderInspector(name) {
     return;
   }
   try {
-    const result = await invoke("render_preview", { kind: entry.kind, text });
+    const result = await invoke("render_preview", { name, kind: entry.kind, text });
     if (my !== inspectSeq) return;
     showFitted(renderSlot, result);
   } catch (e) {

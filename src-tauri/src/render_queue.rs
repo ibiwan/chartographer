@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use chartographer_corpus::Corpus;
-use chartographer_render::{MathStyle, Renderer};
+use chartographer_render::{MathStyle, Owner, Renderer};
 
 use crate::compose::Composer;
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,8 @@ pub struct Job {
     pub corpus: Option<Corpus>,
     /// The id of the file being rendered, so it cannot embed itself.
     pub id: Option<String>,
+    /// Whose render this is, for the cache (formulas only).
+    pub owner: Owner,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -155,7 +157,7 @@ fn render(renderer: &Renderer, job: Job) -> RenderResult {
             return RenderResult::Err { seq: job.seq, errors };
         }
     };
-    match renderer.render_math(prelude, &job.text, MathStyle::Display) {
+    match renderer.render_math(job.owner, prelude, &job.text, MathStyle::Display) {
         Ok(r) => RenderResult::Formula { seq: job.seq, light: r.light, dark: r.dark },
         Err(diags) => RenderResult::Err {
             seq: job.seq,
@@ -185,7 +187,9 @@ mod tests {
         for seq in 1..=5 {
             for window in ["a", "b"] {
                 let text = format!("x^{seq}");
-                queue.submit(window, Job { seq, kind: JobKind::Formula, text, prelude: Ok(String::new()), corpus: None, id: None });
+                let owner = Owner::Window(window.into());
+                let kind = JobKind::Formula;
+                queue.submit(window, Job { seq, kind, text, prelude: Ok(String::new()), corpus: None, id: None, owner });
             }
         }
         let worker = queue.clone();

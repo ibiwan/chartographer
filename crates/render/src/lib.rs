@@ -15,7 +15,7 @@ use typst::diag::{FileError, FileResult, Severity};
 use typst::foundations::{Bytes, Datetime, Duration};
 use typst::syntax::{FileId, Source};
 use typst::text::{Font, FontBook};
-use typst::utils::LazyHash;
+use typst::utils::{LazyHash, hash128};
 use typst::{Library, LibraryExt, World, WorldExt};
 use typst_layout::PagedDocument;
 
@@ -30,6 +30,23 @@ pub enum MathStyle {
     Display,
     /// In a sentence: compact fractions, limits beside.
     Inline,
+}
+
+/// Whose formula a render is. Each owner keeps only its latest render in each
+/// style, so a changed formula replaces its old render.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Owner {
+    /// A snippet as saved: its id, or its file name if it has none.
+    File(String),
+    /// The text being edited in a window, by label. Kept apart from the saved
+    /// file, which other documents go on showing meanwhile.
+    Window(String),
+}
+
+/// A render, and a hash of everything it was made from.
+struct Cached {
+    from: u128,
+    rendered: Rendered,
 }
 
 /// Light and dark SVG renderings of one formula.
@@ -53,12 +70,10 @@ pub struct Renderer {
     library: LazyHash<Library>,
     book: LazyHash<FontBook>,
     fonts: Vec<Font>,
-    /// Successful renders keyed by style, prelude and formula text. Cleared wholesale when it
-    /// grows large; a placeholder until the content-hash cache exists.
-    cache: Mutex<HashMap<String, Rendered>>,
+    /// The latest successful render of each formula in each style. As big as
+    /// what is in use, so long as [`Renderer::retain`] is told who is left.
+    cache: Mutex<HashMap<(Owner, MathStyle), Cached>>,
 }
-
-const CACHE_LIMIT: usize = 2000;
 
 impl Default for Renderer {
     fn default() -> Self {
@@ -81,22 +96,35 @@ impl Renderer {
 
     /// Render math to light and dark SVGs. `math` is the bare formula
     /// body, without `$` delimiters; `prelude` is Typst markup placed before
-    /// it (definitions shared by every formula), possibly empty.
-    pub fn render_math(&self, prelude: &str, math: &str, style: MathStyle) -> Result<Rendered, Vec<Diagnostic>> {
-        let key = format!("{style:?}\0{prelude}\0{math}");
-        if let Some(hit) = self.cache.lock().unwrap().get(&key) {
-            return Ok(hit.clone());
+    /// it (definitions shared by every formula), possibly empty. The last
+    /// render for `owner` is reused if nothing it was made from has changed.
+    pub fn render_math(
+        &self,
+        owner: Owner,
+        prelude: &str,
+        math: &str,
+        style: MathStyle,
+    ) -> Result<Rendered, Vec<Diagnostic>> {
+        let key = (owner, style);
+        let from = hash128(&(prelude, math));
+        if let Some(hit) = self.cache.lock().unwrap().get(&key).filter(|c| c.from == from) {
+            return Ok(hit.rendered.clone());
         }
-        let rendered = Rendered {
-            light: self.render_one(prelude, math, style, LIGHT_FILL)?,
-            dark: self.render_one(prelude, math, style, DARK_FILL)?,
-        };
+        let result = self.render_one(prelude, math, style, LIGHT_FILL).and_then(|light| {
+            Ok(Rendered { light, dark: self.render_one(prelude, math, style, DARK_FILL)? })
+        });
         let mut cache = self.cache.lock().unwrap();
-        if cache.len() >= CACHE_LIMIT {
-            cache.clear();
-        }
-        cache.insert(key, rendered.clone());
-        Ok(rendered)
+        match &result {
+            Ok(rendered) => cache.insert(key, Cached { from, rendered: rendered.clone() }),
+            // The old render is of text that is gone.
+            Err(_) => cache.remove(&key),
+        };
+        result
+    }
+
+    /// Forget the renders of owners that are gone: `live` says which are left.
+    pub fn retain(&self, live: impl Fn(&Owner) -> bool) {
+        self.cache.lock().unwrap().retain(|(owner, _), _| live(owner));
     }
 
     fn render_one(&self, prelude: &str, math: &str, style: MathStyle, fill: &str) -> Result<String, Vec<Diagnostic>> {
@@ -194,9 +222,46 @@ impl World for MathWorld<'_> {
 mod tests {
     use super::*;
 
+    fn file(id: &str) -> Owner {
+        Owner::File(id.into())
+    }
+
+    #[test]
+    fn each_owner_keeps_its_latest_render() {
+        let r = Renderer::new();
+        let from = |owner: Owner| r.cache.lock().unwrap().get(&(owner, MathStyle::Display)).map(|c| c.from);
+        let len = || r.cache.lock().unwrap().len();
+        let window = || Owner::Window("doc-1".into());
+        let x = r.render_math(file("a"), "", "x", MathStyle::Display).unwrap();
+        let first = from(file("a"));
+
+        // Editing in a window leaves the saved file's render alone.
+        for text in ["x^2", "x^3"] {
+            r.render_math(window(), "", text, MathStyle::Display).unwrap();
+        }
+        assert_eq!((len(), from(file("a"))), (2, first));
+
+        // A changed formula or prelude replaces the old render; a style adds one.
+        let y = r.render_math(file("a"), "", "y", MathStyle::Display).unwrap();
+        assert_ne!(x.light, y.light);
+        let second = from(file("a"));
+        r.render_math(file("a"), "#let a = 1", "y", MathStyle::Display).unwrap();
+        assert!(first != second && second != from(file("a")));
+        assert_eq!(len(), 2);
+        r.render_math(file("a"), "", "y", MathStyle::Inline).unwrap();
+        assert_eq!(len(), 3);
+
+        // An error drops the render it replaces; owners that are gone go too.
+        assert!(r.render_math(window(), "", "#nope", MathStyle::Display).is_err());
+        assert_eq!((len(), from(window())), (2, None));
+        r.render_math(file("b"), "", "z", MathStyle::Display).unwrap();
+        r.retain(|owner| *owner == file("b"));
+        assert_eq!((len(), from(file("a"))), (1, None));
+    }
+
     #[test]
     fn renders_simple_formula() {
-        let r = Renderer::new().render_math("", "x^2 + 1", MathStyle::Display).unwrap();
+        let r = Renderer::new().render_math(file("a"), "", "x^2 + 1", MathStyle::Display).unwrap();
         assert!(r.light.starts_with("<svg"));
         assert!(r.dark.starts_with("<svg"));
         assert_ne!(r.light, r.dark);
@@ -204,15 +269,15 @@ mod tests {
 
     #[test]
     fn renders_empty_formula() {
-        assert!(Renderer::new().render_math("", "", MathStyle::Display).is_ok());
-        assert!(Renderer::new().render_math("", "", MathStyle::Inline).is_ok());
+        assert!(Renderer::new().render_math(file("a"), "", "", MathStyle::Display).is_ok());
+        assert!(Renderer::new().render_math(file("a"), "", "", MathStyle::Inline).is_ok());
     }
 
     #[test]
     fn inline_style_is_more_compact() {
         let renderer = Renderer::new();
         let height = |math, style| -> f64 {
-            let svg = renderer.render_math("", math, style).unwrap().light;
+            let svg = renderer.render_math(file("a"), "", math, style).unwrap().light;
             let at = svg.find("height=\"").unwrap() + 8;
             svg[at..].split(|c: char| !c.is_ascii_digit() && c != '.').next().unwrap().parse().unwrap()
         };
@@ -227,14 +292,14 @@ mod tests {
     fn prelude_definitions_apply() {
         let renderer = Renderer::new();
         let prelude = "#let up = $smile #h(-.75em) arrow.t$\n";
-        assert!(renderer.render_math(prelude, "x up y", MathStyle::Display).is_ok());
+        assert!(renderer.render_math(file("a"), prelude, "x up y", MathStyle::Display).is_ok());
         // Without the prelude, `up` is unknown.
-        assert!(renderer.render_math("", "x up y", MathStyle::Display).is_err());
+        assert!(renderer.render_math(file("a"), "", "x up y", MathStyle::Display).is_err());
     }
 
     #[test]
     fn prelude_errors_name_their_line() {
-        let errs = Renderer::new().render_math("#let a = 1\n#nope", "x", MathStyle::Display).unwrap_err();
+        let errs = Renderer::new().render_math(file("a"), "#let a = 1\n#nope", "x", MathStyle::Display).unwrap_err();
         assert!(errs[0].message.starts_with("math prelude, line 2:"), "{}", errs[0].message);
         assert!(errs[0].range.is_none());
     }
@@ -243,7 +308,7 @@ mod tests {
     fn error_range_points_into_math() {
         let math = "x + #nope";
         for style in [MathStyle::Display, MathStyle::Inline] {
-            let errs = Renderer::new().render_math("#let a = 1", math, style).unwrap_err();
+            let errs = Renderer::new().render_math(file("a"), "#let a = 1", math, style).unwrap_err();
             assert!(!errs.is_empty());
             let r = errs[0].range.clone().expect("range in user text");
             assert!(math[r].contains("nope"));

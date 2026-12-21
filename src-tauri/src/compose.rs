@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use chartographer_corpus::{Corpus, Kind, is_id};
-use chartographer_render::{MathStyle, Renderer, graphic, markdown};
+use chartographer_render::{MathStyle, Owner, Renderer, graphic, markdown};
 use markdown::{Embed, escape};
 
 pub struct Composer<'a> {
@@ -55,9 +55,9 @@ impl<'a> Composer<'a> {
         Some(self.snippet(id, alt).unwrap_or_else(|why| placeholder(id, alt, &why)))
     }
 
-    fn formula(&self, text: &str, alt: &str, style: MathStyle) -> Result<String, String> {
+    fn formula(&self, id: &str, text: &str, alt: &str, style: MathStyle) -> Result<String, String> {
         let prelude = self.prelude.as_ref().map_err(|e| format!("math prelude: {e}"))?;
-        let r = self.renderer.render_math(prelude, text, style).map_err(|diags| {
+        let r = self.renderer.render_math(Owner::File(id.to_owned()), prelude, text, style).map_err(|diags| {
             diags.first().map_or("could not render".into(), |d| d.message.clone())
         })?;
         Ok(picture(&r.light, &r.dark, alt))
@@ -81,8 +81,8 @@ impl<'a> Composer<'a> {
         let mut inline_body = None;
         let body = match kind {
             Kind::Formula => {
-                inline_body = Some(self.formula(&text, alt, MathStyle::Inline)?);
-                self.formula(&text, alt, MathStyle::Display)?
+                inline_body = Some(self.formula(id, &text, alt, MathStyle::Inline)?);
+                self.formula(id, &text, alt, MathStyle::Display)?
             }
             Kind::Document => {
                 self.stack.push(id.to_owned());
