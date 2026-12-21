@@ -11,6 +11,7 @@ const editor = $("editor");
 const preview = $("preview");
 const formula = $("formula");
 const markdown = $("markdown");
+const backdrop = $("backdrop");
 
 const IDLE_SAVE_MS = 30_000;
 const PLACEHOLDER = {
@@ -55,8 +56,15 @@ function save() {
     const text = editor.value;
     try {
       if (isDirty()) {
+        const before = savedText;
         const { commitError } = await invoke("save_document", { text });
         savedText = text;
+        // Changed alt text renames the matching tag on the embedded file.
+        if (entry?.kind === "document") {
+          for (const change of altChanges(before, text)) {
+            emitTo(HOME, "rename-tag", change).catch((e) => setMessage(`Renaming a tag: ${e}`, true));
+          }
+        }
         setProblem("save", null);
         setProblem("changed", null);
         noteCommit(commitError);
@@ -124,9 +132,121 @@ on("render", (result) => {
   } else {
     markdown.innerHTML = result.html; // backend escapes raw HTML in Markdown
     markdown.hidden = false;
+    if (picked) drawPicked();
   }
   preview.classList.remove("stale");
   clearMessage("render");
+});
+
+// ================================================================ references
+
+// An embed's reference in the source: ![alt](id).
+const REFERENCE = /!\[([^\]\n]*)\]\(\s*([0-9a-z]{6})\s*\)/g;
+
+// The picked reference: its id and which occurrence of that id it is (the
+// nth reference in the source is the nth embed of that id in the preview),
+// or, for an embed nested inside another, that element.
+let picked = null;
+
+function references() {
+  return referencesIn(editor.value);
+}
+
+function referencesIn(text) {
+  return [...text.matchAll(REFERENCE)].map((m) => ({ alt: m[1], id: m[2], start: m.index, end: m.index + m[0].length }));
+}
+
+// Alt text changed between two versions of the source: references paired by
+// id and order (the nth reference to an id before with the nth after).
+function altChanges(before, after) {
+  const byId = (refs) => {
+    const map = new Map();
+    for (const r of refs) map.set(r.id, [...(map.get(r.id) ?? []), r.alt]);
+    return map;
+  };
+  const old = byId(referencesIn(before));
+  const changes = [];
+  for (const [id, alts] of byId(referencesIn(after))) {
+    alts.forEach((alt, i) => {
+      const was = old.get(id)?.[i];
+      if (was != null && was !== alt) changes.push({ id, from: was, to: alt });
+    });
+  }
+  return changes;
+}
+
+// Embeds placed by this document itself, not by documents it embeds.
+const ownEmbeds = () => [...markdown.querySelectorAll(".embed")].filter((el) => !el.parentElement.closest(".embed"));
+
+function pick(p) {
+  picked = p;
+  drawPicked();
+  const el = markdown.querySelector(".embed.picked");
+  el?.scrollIntoView({ block: "nearest" });
+}
+
+function drawPicked() {
+  // The source: a box around the reference, drawn on the backdrop.
+  const ref = picked && !picked.el && references().filter((r) => r.id === picked.id)[picked.n];
+  if (ref) {
+    const mark = document.createElement("mark");
+    mark.textContent = editor.value.slice(ref.start, ref.end);
+    // A trailing space keeps a final empty line the same height as the editor's.
+    backdrop.replaceChildren(editor.value.slice(0, ref.start), mark, editor.value.slice(ref.end) + " ");
+    backdrop.scrollTop = editor.scrollTop;
+  } else {
+    backdrop.replaceChildren();
+  }
+  // The preview: an outline around the embed.
+  for (const el of markdown.querySelectorAll(".embed.picked")) el.classList.remove("picked");
+  if (!picked) return;
+  const el = picked.el?.isConnected ? picked.el : ownEmbeds().filter((e) => e.dataset.id === picked.id)[picked.n];
+  el?.classList.add("picked");
+}
+
+function referenceAtCaret() {
+  const at = editor.selectionStart;
+  const refs = references();
+  const ref = refs.find((r) => r.start <= at && at <= r.end);
+  return ref && { id: ref.id, n: refs.filter((r) => r.id === ref.id).indexOf(ref) };
+}
+
+function openSnippet(id) {
+  invoke("open_snippet", { id }).catch((e) => setMessage(`Opening ${id}: ${e}`, true));
+}
+
+editor.addEventListener("click", () => {
+  if (entry?.kind === "document") pick(referenceAtCaret() ?? null);
+});
+editor.addEventListener("dblclick", () => {
+  const ref = entry?.kind === "document" && referenceAtCaret();
+  if (!ref) return;
+  // Undo the word selection a double-click makes, so typing cannot replace it.
+  editor.setSelectionRange(editor.selectionEnd, editor.selectionEnd);
+  openSnippet(ref.id);
+});
+editor.addEventListener("scroll", () => {
+  backdrop.scrollTop = editor.scrollTop;
+});
+new ResizeObserver(drawPicked).observe(editor);
+
+preview.addEventListener("click", (e) => {
+  const el = e.target.closest(".embed");
+  if (!el) return pick(null);
+  const own = ownEmbeds();
+  if (own.includes(el)) {
+    const id = el.dataset.id;
+    pick({ id, n: own.filter((x) => x.dataset.id === id).indexOf(el) });
+  } else {
+    pick({ id: el.dataset.id, el });
+  }
+});
+preview.addEventListener("dblclick", (e) => {
+  const el = e.target.closest(".embed");
+  if (el) {
+    window.getSelection()?.removeAllRanges();
+    openSnippet(el.dataset.id);
+  }
 });
 
 // ================================================================ wiring
@@ -134,15 +254,19 @@ on("render", (result) => {
 // ================================================================ @@ commands
 
 // Typed in a Markdown document, each creates a new file, embeds it where the
-// command was typed, and opens it.
-const COMMANDS = { math: "formula", section: "document" };
+// command was typed, and opens it. The new file gets this document's tags
+// plus its role, which is also the embed's alt text.
+const COMMANDS = {
+  math: { kind: "formula", role: "equation" },
+  section: { kind: "document", role: "section" },
+};
 const COMMAND_AT_CARET = new RegExp(`@@(${Object.keys(COMMANDS).join("|")})$`);
 
 function commandAtCaret() {
   if (entry?.kind !== "document" || editor.selectionStart !== editor.selectionEnd) return null;
   const end = editor.selectionStart;
   const match = COMMAND_AT_CARET.exec(editor.value.slice(Math.max(0, end - 12), end));
-  return match && { kind: COMMANDS[match[1]], text: match[0], start: end - match[0].length };
+  return match && { ...COMMANDS[match[1]], text: match[0], start: end - match[0].length };
 }
 
 // Replace a range of the editor's text, keeping the change undoable.
@@ -155,20 +279,24 @@ function replaceText(start, end, text) {
   }
 }
 
-async function runCommand({ kind, text, start }) {
+const tagText = (tag) => (tag.value == null ? tag.key : `${tag.key}=${tag.value}`);
+
+async function runCommand({ kind, role, text, start }) {
+  const tags = [...(entry.parsed?.tags ?? []).map(tagText), role];
   let made;
   try {
-    made = await invoke("create_file", { kind });
+    made = await invoke("create_file", { kind, tags });
   } catch (e) {
     return setMessage(`${text}: could not create the file: ${e}`, true);
   }
-  const { entry: file, commitError } = made;
+  const { entry: file, commitError, tagError } = made;
   const id = file.parsed?.id ?? file.name;
-  const embed = `![](${id})`;
+  const embed = `![${role}](${id})`;
   // Typing may have gone on meanwhile: replace the command if it is still
   // where it was, otherwise insert at the caret.
   if (editor.value.slice(start, start + text.length) === text) replaceText(start, start + text.length, embed);
   else replaceText(editor.selectionStart, editor.selectionEnd, embed);
+  if (tagError) setMessage(`Created ${file.name} without tags: ${tagError}`, true);
   if (commitError) setMessage(`Created ${file.name} but did not commit it: ${commitError}`, true);
   try {
     await invoke("open_document", { name: file.name });
@@ -178,6 +306,7 @@ async function runCommand({ kind, text, start }) {
 }
 
 editor.addEventListener("input", (e) => {
+  if (picked) drawPicked();
   // Undo and redo can bring a command's text back; that must not run it again.
   const typed = !e.isComposing && !e.inputType?.startsWith("history");
   const command = typed && commandAtCaret();
@@ -191,6 +320,7 @@ editor.addEventListener("input", (e) => {
 document.addEventListener("keydown", (e) => {
   const mac = /Mac/.test(navigator.platform || navigator.userAgent);
   const mod = mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+  if (e.key === "Escape" && picked) pick(null);
   if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {
     e.preventDefault();
     save();

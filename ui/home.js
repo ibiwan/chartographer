@@ -95,6 +95,43 @@ on("documents", (open) => {
   updateInspectorState();
 });
 
+// ================================================================ layout
+
+// The file list's width, as a share of the window so it keeps its proportion
+// when the window is resized. Remembered between runs.
+const appGrid = document.querySelector(".app");
+const splitter = $("splitter");
+const WIDTH_KEY = "files-width";
+
+function setFilesWidth(share) {
+  if (share == null || !(share > 0 && share < 1)) return appGrid.style.removeProperty("--files-width");
+  appGrid.style.setProperty("--files-width", `${(share * 100).toFixed(2)}%`);
+}
+setFilesWidth(Number(localStorage.getItem(WIDTH_KEY)) || null);
+
+splitter.addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  splitter.setPointerCapture(e.pointerId);
+  splitter.classList.add("dragging");
+  document.body.classList.add("resizing");
+});
+splitter.addEventListener("pointermove", (e) => {
+  if (!splitter.hasPointerCapture(e.pointerId)) return;
+  const share = Math.min(0.9, Math.max(0.1, e.clientX / window.innerWidth));
+  setFilesWidth(share);
+});
+splitter.addEventListener("pointerup", (e) => {
+  splitter.releasePointerCapture(e.pointerId);
+  splitter.classList.remove("dragging");
+  document.body.classList.remove("resizing");
+  const share = parseFloat(appGrid.style.getPropertyValue("--files-width")) / 100;
+  if (share) localStorage.setItem(WIDTH_KEY, String(share));
+});
+splitter.addEventListener("dblclick", () => {
+  localStorage.removeItem(WIDTH_KEY);
+  setFilesWidth(null);
+});
+
 // ================================================================ document windows
 
 async function openDocument(entry) {
@@ -718,6 +755,53 @@ function finalTag(value) {
   if (!k && !v) return "";
   return k && v ? `${k}=${v}` : null;
 }
+
+// Any text as a tag, the way the backend's clean_tag does it: lowercase, drop
+// characters tags cannot hold, keep the first "=", tidy spaces.
+function cleanTag(text) {
+  let out = "";
+  let eq = false;
+  for (const ch of text) {
+    const c = /\s/.test(ch) ? " " : ch.toLowerCase();
+    if (/^[a-z0-9 ._-]$/.test(c) && !(c === " " && out.endsWith(" "))) out += c;
+    else if (c === "=" && !eq) {
+      eq = true;
+      out += "=";
+    }
+  }
+  const i = out.indexOf("=");
+  if (i < 0) return out.trim();
+  const [k, v] = [out.slice(0, i).trim(), out.slice(i + 1).trim()];
+  return k && v ? `${k}=${v}` : k || v;
+}
+
+// A document changed an embed's alt text. If the embedded file has a tag
+// matching the old text, rename it to the new text; if it has no tags at
+// all, give it the new text as its tag.
+on("rename-tag", async ({ id, from, to }) => {
+  const old = cleanTag(from);
+  const tag = cleanTag(to);
+  if (old === tag) return;
+  await refreshFiles();
+  const matches = files.filter((f) => f.parsed?.id === id);
+  if (matches.length !== 1) return; // the embed itself shows a missing or shared id
+  const [file] = matches;
+  const tags = file.parsed.tags.map(tagText);
+  const untagged = tags.length === 0;
+  if (!untagged && !(old && tags.includes(old))) return; // alt text that was never a tag
+  if (!tag) {
+    const kept = untagged ? `Left ${id} untagged` : `Kept the tag "${old}" on ${id}`;
+    setMessage(`${kept}: "${to}" has no characters a tag can hold`, true);
+    return;
+  }
+  if (untagged) {
+    await editTags(file.name, () => [tag]);
+    setMessage(`Tagged ${id} "${tag}"`);
+  } else {
+    await editTags(file.name, (ts) => ts.map((t) => (t === old ? tag : t)));
+    setMessage(`Renamed the tag "${old}" to "${tag}" on ${id}`);
+  }
+});
 
 function flash(el) {
   el.classList.remove("flash");

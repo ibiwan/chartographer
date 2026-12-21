@@ -258,19 +258,38 @@ struct Created {
     entry: Entry,
     #[serde(flatten)]
     outcome: CommitOutcome,
+    /// Set only by [`create_file`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tag_error: Option<String>,
 }
 
 /// Create an empty file with a fresh id and commit it. `kind` is "formula" or
 /// "document".
 #[tauri::command]
-fn create_file(app: AppHandle, kind: String, current: State<'_, Current>) -> Result<Created, String> {
+///
+/// `tags` (from an @@ command) are applied before the commit, so the file is
+/// created already tagged. If they cannot be (a bad tag, a name too long),
+/// the file keeps no tags and `tagError` says why.
+fn create_file(
+    app: AppHandle,
+    kind: String,
+    tags: Option<Vec<String>>,
+    current: State<'_, Current>,
+) -> Result<Created, String> {
     let kind = match kind.as_str() {
         "formula" => Kind::Formula,
         "document" => Kind::Document,
         other => return Err(format!("cannot create a file of kind {other:?}")),
     };
     let corpus = current.get()?;
-    let entry = corpus.create(kind).map_err(|e| e.to_string())?;
+    let mut entry = corpus.create(kind).map_err(|e| e.to_string())?;
+    let mut tag_error = None;
+    if let Some(tags) = tags.filter(|t| !t.is_empty()) {
+        match corpus.retag(&entry.name, &tags) {
+            Ok(tagged) => entry = tagged,
+            Err(e) => tag_error = Some(e.to_string()),
+        }
+    }
     let outcome = commit(&corpus, &entry.name, Change::Created);
     // Documents can create files too (@@math): the home window lists it and
     // retries a failed commit.
@@ -282,7 +301,7 @@ fn create_file(app: AppHandle, kind: String, current: State<'_, Current>) -> Res
     }
     send(&app, HOME, "created", New { name: &entry.name, commit_error: &outcome.commit_error });
     snippets_changed(&app, None);
-    Ok(Created { entry, outcome })
+    Ok(Created { entry, outcome, tag_error })
 }
 
 /// Show a file in its own window, or bring that window forward if it is
@@ -330,6 +349,29 @@ async fn open_document(
     }
     announce_documents(&app);
     Ok(())
+}
+
+/// Open the file with this id (from an embed), or say why not.
+#[tauri::command]
+async fn open_snippet(
+    app: AppHandle,
+    id: String,
+    current: State<'_, Current>,
+    docs: State<'_, Documents>,
+) -> Result<(), String> {
+    let names: Vec<String> = current
+        .get()?
+        .list()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|e| e.parsed.as_ref().is_some_and(|p| p.id == id))
+        .map(|e| e.name)
+        .collect();
+    match names.as_slice() {
+        [] => Err(format!("no file has the id {id}")),
+        [name] => open_document(app, name.clone(), current, docs).await,
+        many => Err(format!("{} files have the id {id}: {}", many.len(), many.join(", "))),
+    }
 }
 
 /// The documents open now.
@@ -561,7 +603,7 @@ fn retag_file(
             .err()
             .map(|e| e.to_string())
     };
-    Ok(Created { entry, outcome: CommitOutcome { commit_error } })
+    Ok(Created { entry, outcome: CommitOutcome { commit_error }, tag_error: None })
 }
 
 /// The start of a file, for the inspector.
@@ -699,6 +741,7 @@ fn main() {
             list_files,
             create_file,
             open_document,
+            open_snippet,
             open_documents,
             close_documents,
             read_document,

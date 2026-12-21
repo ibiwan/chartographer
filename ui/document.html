@@ -9,8 +9,12 @@
 </head>
 <body>
   <main id="document-view" class="document-view">
-    <textarea id="editor" class="editor" aria-label="Source" spellcheck="false"
-      autocomplete="off" autocapitalize="off" autocorrect="off" disabled></textarea>
+    <div class="source">
+      <!-- A copy of the text behind the editor, where the picked reference's box is drawn. -->
+      <div id="backdrop" class="editor backdrop" aria-hidden="true"></div>
+      <textarea id="editor" class="editor" aria-label="Source" spellcheck="false"
+        autocomplete="off" autocapitalize="off" autocorrect="off" disabled></textarea>
+    </div>
     <div id="preview" class="preview" aria-label="Rendered">
       <picture id="formula" class="formula" hidden>
         <source media="(prefers-color-scheme: dark)">
