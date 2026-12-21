@@ -91,11 +91,14 @@ impl<'a> Composer<'a> {
                 html
             }
             Kind::Text => format!("<pre>{}</pre>", escape(&text)),
+            // As an image, so nothing in the SVG can run.
+            Kind::Graphic => format!("<img alt=\"{}\" src=\"{}\">", escape(alt), svg_url(&text)),
             Kind::Settings | Kind::Other => return Err(format!("{name} cannot be embedded")),
         };
         let class = match kind {
             Kind::Formula => "formula",
             Kind::Document => "document",
+            Kind::Graphic => "graphic",
             _ => "text",
         };
         Ok(format!(
@@ -147,10 +150,16 @@ mod tests {
     #[test]
     fn embeds_each_kind() {
         let html = render(
-            &[("aaaaa1 [x].typ", "zed^2"), ("bbbbb2.md", "inner *em*"), ("ccccc3.txt", "a < b")],
+            &[
+                ("aaaaa1 [x].typ", "zed^2"),
+                ("bbbbb2.md", "inner *em*"),
+                ("ccccc3.txt", "a < b"),
+                ("ddddd4 [chart].svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
+            ],
             None,
-            "![square](aaaaa1)\n\n![](bbbbb2)\n\n![](ccccc3)\n\n![cat](cat.png)\n",
+            "![square](aaaaa1)\n\n![](bbbbb2)\n\n![](ccccc3)\n\n![cat](cat.png)\n\n![chart](ddddd4)\n",
         );
+        assert!(html.contains(r#"<div class="embed graphic" data-id="ddddd4" title="chart"><img alt="chart" src="data:image/svg+xml"#), "{html}");
         assert!(html.contains(r#"<div class="embed formula" data-id="aaaaa1" title="square"><picture>"#), "{html}");
         assert!(html.contains("data:image/svg+xml;charset=utf-8,%3Csvg"));
         assert!(html.contains(r#"<div class="embed document" data-id="bbbbb2" title="bbbbb2"><p>inner <em>em</em></p>"#));

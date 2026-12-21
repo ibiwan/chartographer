@@ -259,6 +259,7 @@ preview.addEventListener("dblclick", (e) => {
 const COMMANDS = {
   math: { kind: "formula", role: "equation" },
   section: { kind: "document", role: "section" },
+  chart: { kind: "graphic", role: "chart" },
 };
 const COMMAND_AT_CARET = new RegExp(`@@(${Object.keys(COMMANDS).join("|")})$`);
 

@@ -23,6 +23,8 @@ pub enum JobKind {
     Formula,
     /// A `.md` file.
     Document,
+    /// A `.svg` file, shown as an image.
+    Graphic,
 }
 
 pub struct Job {
@@ -42,6 +44,7 @@ pub struct Job {
 pub enum RenderResult {
     Formula { seq: u64, light: String, dark: String },
     Document { seq: u64, html: String },
+    Graphic { seq: u64, svg: String },
     Err { seq: u64, errors: Vec<ErrorInfo> },
 }
 
@@ -128,6 +131,9 @@ pub fn render_safely(renderer: &Renderer, job: Job) -> RenderResult {
 }
 
 fn render(renderer: &Renderer, job: Job) -> RenderResult {
+    if let JobKind::Graphic = job.kind {
+        return RenderResult::Graphic { seq: job.seq, svg: job.text };
+    }
     if let JobKind::Document = job.kind {
         let Some(corpus) = &job.corpus else {
             let errors = vec![ErrorInfo { message: "no corpus is open".into(), start: None, end: None }];

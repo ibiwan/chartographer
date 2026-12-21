@@ -279,6 +279,7 @@ fn create_file(
     let kind = match kind.as_str() {
         "formula" => Kind::Formula,
         "document" => Kind::Document,
+        "graphic" => Kind::Graphic,
         other => return Err(format!("cannot create a file of kind {other:?}")),
     };
     let corpus = current.get()?;
@@ -315,6 +316,18 @@ async fn open_document(
     docs: State<'_, Documents>,
 ) -> Result<(), String> {
     let corpus = current.get()?;
+    // Drawings open in an outside app, not a window of ours.
+    if corpus.entry(&name).kind == Kind::Graphic {
+        let path = corpus.path(&name).map_err(|e| e.to_string())?;
+        let app_name = corpus.config()?.editors.svg;
+        return app
+            .opener()
+            .open_path(path.to_string_lossy(), app_name.as_deref())
+            .map_err(|e| match &app_name {
+                Some(a) => format!("could not open it in {a} (set [editors] svg in {MARKER}): {e}"),
+                None => format!("could not open it in the default app for SVG: {e}"),
+            });
+    }
     // Fail here, in the home window, rather than open a window on nothing.
     corpus.read(&name).map_err(|e| e.to_string())?;
     let (label, n) = match docs.claim(&name) {

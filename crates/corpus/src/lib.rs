@@ -40,6 +40,10 @@ const MARKER_TEXT: &str = "\
 # prelude = '''
 # #let up = $smile #h(-.75em) arrow.t$
 # '''
+
+# Outside apps for files the tool does not edit itself, e.g.
+# [editors]
+# svg = \"Affinity\"
 ";
 
 /// Corpus settings, from the marker file.
@@ -47,6 +51,16 @@ const MARKER_TEXT: &str = "\
 #[serde(default)]
 pub struct Config {
     pub math: MathConfig,
+    pub editors: EditorsConfig,
+}
+
+/// Outside apps that open kinds of file the tool does not edit itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct EditorsConfig {
+    /// The app that opens `.svg` files, e.g. "Affinity". The system's
+    /// default app for SVG when not set.
+    pub svg: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
@@ -76,6 +90,8 @@ pub enum Kind {
     Document,
     /// Plain text, `.txt`. Shown as is; nothing to render.
     Text,
+    /// A drawing, `.svg`, edited in an outside app.
+    Graphic,
     /// The marker file, [`MARKER`]: corpus settings.
     Settings,
     /// Anything else.
@@ -88,6 +104,7 @@ impl Kind {
             "typ" => Kind::Formula,
             "md" => Kind::Document,
             "txt" => Kind::Text,
+            "svg" => Kind::Graphic,
             _ => Kind::Other,
         }
     }
@@ -97,7 +114,19 @@ impl Kind {
             Kind::Formula => Some("typ"),
             Kind::Document => Some("md"),
             Kind::Text => Some("txt"),
+            Kind::Graphic => Some("svg"),
             Kind::Settings | Kind::Other => None,
+        }
+    }
+
+    /// What a new file of this kind starts with: an empty canvas for a
+    /// drawing (an empty file is not an SVG), nothing otherwise.
+    pub fn template(self) -> &'static str {
+        match self {
+            Kind::Graphic => {
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"300\" viewBox=\"0 0 400 300\"></svg>\n"
+            }
+            _ => "",
         }
     }
 }
@@ -273,7 +302,10 @@ impl Corpus {
             let id = fresh_id(&taken);
             let name = format!("{id}.{ext}");
             match fs::OpenOptions::new().write(true).create_new(true).open(self.root.join(&name)) {
-                Ok(_) => return Ok(entry_for(name)),
+                Ok(mut f) => {
+                    f.write_all(kind.template().as_bytes())?;
+                    return Ok(entry_for(name));
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
             }

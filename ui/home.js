@@ -13,7 +13,7 @@ const inspector = $("inspector");
 
 const PREVIEW_LINES = 20;
 const SAVE_TIMEOUT_MS = 10_000;
-const EXT = { formula: "typ", document: "md", text: "txt" };
+const EXT = { formula: "typ", document: "md", text: "txt", graphic: "svg" };
 
 let files = [];            // listing from the backend (with commit state)
 let tagStats = null;       // tag frequencies across the corpus
@@ -136,7 +136,7 @@ splitter.addEventListener("dblclick", () => {
 
 async function openDocument(entry) {
   if (entry.kind === "other") {
-    setMessage(`${entry.name}: only .typ, .md and .txt files can be opened`, true);
+    setMessage(`${entry.name}: only .typ, .md, .txt and .svg files can be opened`, true);
     return;
   }
   try {
@@ -589,7 +589,7 @@ async function renderInspector(name) {
   state.className = "state";
   view.append(state);
 
-  const renderable = entry.kind === "formula" || entry.kind === "document";
+  const renderable = ["formula", "document", "graphic"].includes(entry.kind);
   let renderSlot = null;
   if (renderable) {
     view.append(heading("Rendered"));
@@ -948,6 +948,14 @@ function showFitted(slot, result) {
     img.src = svgUrl(result.light);
     picture.append(source, img);
     inner.append(picture);
+    img.decode().then(fit, fit);
+  } else if (result.kind === "graphic") {
+    // As an image, so nothing in the SVG can run; on white, as drawn.
+    const img = document.createElement("img");
+    img.alt = "";
+    img.className = "graphic";
+    img.src = svgUrl(result.svg);
+    inner.append(img);
     img.decode().then(fit, fit);
   } else {
     const article = document.createElement("article");
