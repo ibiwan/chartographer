@@ -208,7 +208,7 @@ function referenceAtCaret() {
   const at = editor.selectionStart;
   const refs = references();
   const ref = refs.find((r) => r.start <= at && at <= r.end);
-  return ref && { id: ref.id, n: refs.filter((r) => r.id === ref.id).indexOf(ref) };
+  return ref && { ...ref, n: refs.filter((r) => r.id === ref.id).indexOf(ref) };
 }
 
 function openSnippet(id) {
@@ -218,9 +218,14 @@ function openSnippet(id) {
 editor.addEventListener("click", () => {
   if (entry?.kind === "document") pick(referenceAtCaret() ?? null);
 });
+// A double-click on a reference's alt text, `![alt]`, selects all of it to
+// type over; on the rest, `(id)`, opens the snippet.
 editor.addEventListener("dblclick", () => {
   const ref = entry?.kind === "document" && referenceAtCaret();
   if (!ref) return;
+  const alt = ref.start + "![".length;
+  const altEnd = alt + ref.alt.length;
+  if (editor.selectionStart <= altEnd) return editor.setSelectionRange(alt, altEnd);
   // Undo the word selection a double-click makes, so typing cannot replace it.
   editor.setSelectionRange(editor.selectionEnd, editor.selectionEnd);
   openSnippet(ref.id);
