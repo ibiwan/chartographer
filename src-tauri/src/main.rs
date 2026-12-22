@@ -580,6 +580,42 @@ fn file_menu(app: AppHandle, window: WebviewWindow, name: String) -> Result<(), 
     window.popup_menu(&menu).map_err(e)
 }
 
+/// What the right-click menu says for a snippet, and whether it can be opened:
+/// its id and tags, or its id and why not.
+fn snippet_label(entries: &[Entry], id: &str) -> (String, bool) {
+    let mut with_id = entries.iter().filter_map(|e| e.parsed.as_ref()).filter(|p| p.id == id);
+    match (with_id.next(), with_id.count()) {
+        (None, _) => (format!("{id}: no file has this id"), false),
+        (Some(parsed), 0) => {
+            let tags: Vec<String> = parsed.tags.iter().map(|t| t.to_string()).collect();
+            (format!("Open {id}  {}", tags.join(" · ")).trim_end().to_owned(), true)
+        }
+        (Some(_), more) => (format!("{id}: {} files have this id", more + 1), false),
+    }
+}
+
+/// Show a document window's right-click menu for the snippets under the
+/// pointer, in the order given. A choice comes back to that window as an
+/// "open-snippet" event.
+#[tauri::command]
+fn snippet_menu(
+    app: AppHandle,
+    window: WebviewWindow,
+    ids: Vec<String>,
+    current: State<'_, Current>,
+) -> Result<(), String> {
+    let entries = current.get()?.list().map_err(|e| e.to_string())?;
+    let menu = Menu::new(&app).map_err(|e| e.to_string())?;
+    for id in ids {
+        let (label, can_open) = snippet_label(&entries, &id);
+        let choice = format!("snippet:{}:{id}", window.label());
+        MenuItem::with_id(&app, choice, label, can_open, None::<&str>)
+            .and_then(|item| menu.append(&item))
+            .map_err(|e| e.to_string())?;
+    }
+    window.popup_menu(&menu).map_err(|e| e.to_string())
+}
+
 /// Show a file in the system's file manager.
 #[tauri::command]
 fn reveal_file(app: AppHandle, name: String, current: State<'_, Current>) -> Result<(), String> {
@@ -800,6 +836,11 @@ fn main() {
                 send(app, HOME, "file-menu", FileMenu { action, name });
                 return;
             }
+            // "snippet:<window>:<id>", from a document window's menu.
+            if let Some((window, id)) = event.id().as_ref().strip_prefix("snippet:").and_then(|r| r.split_once(':')) {
+                send(app, window, "open-snippet", id);
+                return;
+            }
             if event.id() != "quit" {
                 return;
             }
@@ -850,6 +891,7 @@ fn main() {
             retry_commit,
             retag_file,
             file_menu,
+            snippet_menu,
             reveal_file,
             delete_file,
             peek_file,
@@ -859,4 +901,25 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running chartographer");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snippet_labels() {
+        let dir = std::env::temp_dir().join(format!("chartographer-labels-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [MARKER, "aaaaa1 [unit 6] [x=2].md", "bbbbb2.typ", "ccccc3.md", "ccccc3 [y].md"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        let entries = Corpus::open(&dir).unwrap().list().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let label = |id| snippet_label(&entries, id);
+        assert_eq!(label("aaaaa1"), ("Open aaaaa1  unit 6 · x=2".into(), true));
+        assert_eq!(label("bbbbb2"), ("Open bbbbb2".into(), true));
+        assert_eq!(label("ccccc3"), ("ccccc3: 2 files have this id".into(), false));
+        assert_eq!(label("ddddd4"), ("ddddd4: no file has this id".into(), false));
+    }
 }

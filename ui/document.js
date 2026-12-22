@@ -241,8 +241,8 @@ makeSplitter($("splitter"), view, () =>
   narrow.matches ? { name: "source-height", stacked: true } : { name: "source-width" },
 );
 
-preview.addEventListener("click", (e) => {
-  const el = e.target.closest(".embed");
+// Pick the embed `el` (none if null).
+function pickEmbed(el) {
   if (!el) return pick(null);
   const own = ownEmbeds();
   if (own.includes(el)) {
@@ -251,7 +251,21 @@ preview.addEventListener("click", (e) => {
   } else {
     pick({ id: el.dataset.id, el });
   }
+}
+
+preview.addEventListener("click", (e) => pickEmbed(e.target.closest(".embed")));
+// Right-click: a menu of the snippets here, from the nearest embed out to the
+// one this document embeds itself. The choice comes back as "open-snippet".
+preview.addEventListener("contextmenu", (e) => {
+  const nearest = e.target.closest(".embed");
+  if (!nearest) return;
+  e.preventDefault();
+  pickEmbed(nearest);
+  const ids = new Set(); // each once: a circular reference repeats one
+  for (let el = nearest; el; el = el.parentElement.closest(".embed")) ids.add(el.dataset.id);
+  invoke("snippet_menu", { ids: [...ids] }).catch((err) => setMessage(`Snippet menu: ${err}`, true));
 });
+on("open-snippet", openSnippet);
 preview.addEventListener("dblclick", (e) => {
   const el = e.target.closest(".embed");
   if (el) {
