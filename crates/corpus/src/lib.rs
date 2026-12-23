@@ -294,8 +294,9 @@ impl Corpus {
         Ok(entries)
     }
 
-    /// Create a new empty file of `kind` with a fresh id and no tags.
-    pub fn create(&self, kind: Kind) -> Result<Entry> {
+    /// Create a new file of `kind` with a fresh id and no tags, holding `text`
+    /// or else what a new file of its kind starts with.
+    pub fn create(&self, kind: Kind, text: Option<&str>) -> Result<Entry> {
         let ext = kind.ext().ok_or_else(|| Error::BadName("no extension for kind".into()))?;
         let taken = self.taken_ids()?;
         loop {
@@ -303,7 +304,7 @@ impl Corpus {
             let name = format!("{id}.{ext}");
             match fs::OpenOptions::new().write(true).create_new(true).open(self.root.join(&name)) {
                 Ok(mut f) => {
-                    f.write_all(kind.template().as_bytes())?;
+                    f.write_all(text.unwrap_or(kind.template()).as_bytes())?;
                     return Ok(entry_for(name));
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -797,7 +798,7 @@ mod tests {
     fn retags_and_imports() {
         let dir = tempfile::tempdir().unwrap();
         let p = Corpus::init(dir.path()).unwrap();
-        let f = p.create(Kind::Formula).unwrap();
+        let f = p.create(Kind::Formula, None).unwrap();
         let id = f.parsed.unwrap().id;
 
         let e = p.retag(&f.name, &["draft".into(), "chapter=2".into(), "draft".into()]).unwrap();
@@ -857,8 +858,11 @@ mod tests {
         let p = Corpus::init(dir.path()).unwrap();
         assert!(p.list().unwrap().is_empty());
 
-        let f = p.create(Kind::Formula).unwrap();
-        let d = p.create(Kind::Document).unwrap();
+        let filled = p.create(Kind::Formula, Some("x^2")).unwrap();
+        assert_eq!(p.read(&filled.name).unwrap(), "x^2");
+        fs::remove_file(dir.path().join(&filled.name)).unwrap();
+        let f = p.create(Kind::Formula, None).unwrap();
+        let d = p.create(Kind::Document, None).unwrap();
         assert!(f.name.ends_with(".typ") && d.name.ends_with(".md"));
         fs::write(dir.path().join("stray notes.txt"), "").unwrap();
 

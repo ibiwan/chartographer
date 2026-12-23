@@ -309,11 +309,13 @@ struct Created {
 ///
 /// `tags` (from an @@ command) are applied before the commit, so the file is
 /// created already tagged. If they cannot be (a bad tag, a name too long),
-/// the file keeps no tags and `tagError` says why.
+/// the file keeps no tags and `tagError` says why. `text` is what it holds, if
+/// not what a new file of its kind starts with.
 fn create_file(
     app: AppHandle,
     kind: String,
     tags: Option<Vec<String>>,
+    mut text: Option<String>,
     current: State<'_, Current>,
 ) -> Result<Created, String> {
     let kind = match kind.as_str() {
@@ -323,7 +325,7 @@ fn create_file(
         other => return Err(format!("cannot create a file of kind {other:?}")),
     };
     let corpus = current.get()?;
-    let mut entry = corpus.create(kind).map_err(|e| e.to_string())?;
+    let mut entry = corpus.create(kind, text.as_deref()).map_err(|e| e.to_string())?;
     let mut tag_error = None;
     if let Some(tags) = tags.filter(|t| !t.is_empty()) {
         match corpus.retag(&entry.name, &tags) {

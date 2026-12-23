@@ -299,28 +299,43 @@ function replaceText(start, end, text) {
 
 const tagText = (tag) => (tag.value == null ? tag.key : `${tag.key}=${tag.value}`);
 
-async function runCommand({ kind, role, text, start }) {
+// Create a file and put its embed in place of `text`, at `start`. The file is
+// opened, unless `content` says what it holds already.
+async function runCommand({ kind, role, text, start, content = null }) {
   const tags = [...(entry.parsed?.tags ?? []).map(tagText), role];
   let made;
   try {
-    made = await invoke("create_file", { kind, tags });
+    made = await invoke("create_file", { kind, tags, text: content });
   } catch (e) {
-    return setMessage(`${text}: could not create the file: ${e}`, true);
+    return setMessage(`${content == null ? text : "Math snippet"}: could not create the file: ${e}`, true);
   }
   const { entry: file, commitError, tagError } = made;
   const id = file.parsed?.id ?? file.name;
   const embed = `![${role}](${id})`;
-  // Typing may have gone on meanwhile: replace the command if it is still
-  // where it was, otherwise insert at the caret.
+  // Typing may have gone on meanwhile: replace the text if it is still where
+  // it was, otherwise insert at the caret.
   if (editor.value.slice(start, start + text.length) === text) replaceText(start, start + text.length, embed);
-  else replaceText(editor.selectionStart, editor.selectionEnd, embed);
+  else replaceText(editor.selectionEnd, editor.selectionEnd, embed);
   if (tagError) setMessage(`Created ${file.name} without tags: ${tagError}`, true);
   if (commitError) setMessage(`Created ${file.name} but did not commit it: ${commitError}`, true);
+  if (content != null) return;
   try {
     await invoke("open_document", { name: file.name });
   } catch (e) {
     setMessage(`Created ${file.name} but could not open it: ${e}`, true);
   }
+}
+
+// Move the selected text to a new math snippet, embedded in its place. Spaces
+// at its ends stay in the document. With nothing selected, the same as @@math.
+function mathFromSelection() {
+  if (entry?.kind !== "document") {
+    return setMessage("Math snippets can only be made in a Markdown document", true);
+  }
+  const selected = editor.value.slice(editor.selectionStart, editor.selectionEnd);
+  const text = selected.trim();
+  const start = editor.selectionStart + (text ? selected.indexOf(text) : 0);
+  runCommand({ ...COMMANDS.math, text, start, content: text || null });
 }
 
 editor.addEventListener("input", (e) => {
@@ -364,6 +379,11 @@ document.addEventListener("keydown", (e) => {
   if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {
     e.preventDefault();
     save();
+  }
+  // By position: with Option held, the M key types "µ".
+  if (mod && e.altKey && !e.shiftKey && e.code === "KeyM") {
+    e.preventDefault();
+    if (!e.repeat) mathFromSelection();
   }
 });
 
