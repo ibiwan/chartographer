@@ -15,7 +15,7 @@ use typst::diag::{FileError, FileResult, Severity};
 use typst::foundations::{Bytes, Datetime, Duration, IntoValue};
 use typst::introspection::{MetadataElem, Tag};
 use typst::layout::{Frame, FrameItem};
-use typst::syntax::{FileId, Source};
+use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
 use typst::text::{Font, FontBook};
 use typst::utils::{LazyHash, hash128};
 use typst::{Library, LibraryExt, World, WorldExt};
@@ -24,6 +24,17 @@ use typst_layout::PagedDocument;
 /// Text colours for the two theme variants.
 const LIGHT_FILL: &str = "#1b1b1f";
 const DARK_FILL: &str = "#e6e6ea";
+
+/// What a new graph snippet starts with: a formula that loads [`GRAPH`].
+pub const GRAPH_TEMPLATE: &str = include_str!("graph-template.typ");
+
+/// The one file a formula can import, as `graph.typ`: functions that draw graphs.
+const GRAPH: &str = include_str!("graph.typ");
+
+fn graph_id() -> FileId {
+    let path = VirtualPath::new("graph.typ").expect("a plain file name");
+    RootedPath::new(VirtualRoot::Project, path).intern()
+}
 
 /// The size formulas are set at, in points.
 pub const TEXT_SIZE: f64 = 16.0;
@@ -78,6 +89,7 @@ pub struct Renderer {
     library: LazyHash<Library>,
     book: LazyHash<FontBook>,
     fonts: Vec<Font>,
+    graph: Source,
     /// The latest successful render of each formula in each style. As big as
     /// what is in use, so long as [`Renderer::retain`] is told who is left.
     cache: Mutex<HashMap<(Owner, MathStyle), Cached>>,
@@ -98,6 +110,7 @@ impl Renderer {
             library: LazyHash::new(Library::default()),
             book: LazyHash::new(FontBook::from_fonts(&fonts)),
             fonts,
+            graph: Source::new(graph_id(), GRAPH.into()),
             cache: Mutex::default(),
         }
     }
@@ -179,8 +192,14 @@ impl Renderer {
                 .iter()
                 .filter(|d| d.severity == Severity::Error)
                 .map(|d| {
-                    let range = world.range(d.span);
-                    let message = d.message.to_string();
+                    // A mistake found inside graph.typ: point at what called it.
+                    let own = world.range(d.span).filter(|_| d.span.id() == Some(world.main()));
+                    let call = || {
+                        d.trace.iter().map(|t| t.span).filter(|s| s.id() == Some(world.main())).find_map(|s| world.range(s))
+                    };
+                    let range = own.or_else(call);
+                    // What an `assert` has to say is enough.
+                    let message = d.message.strip_prefix("assertion failed: ").unwrap_or(&d.message).to_owned();
                     match range {
                         // In the math: point at it.
                         Some(r) if r.start >= offset && r.end <= offset + math.len() => {
@@ -210,6 +229,13 @@ impl Renderer {
     }
 }
 
+/// Rules that keep what is in a matrix, vector or cases the size it is when the
+/// formula is on its own. Typst shrinks it to the size of a subscript in a
+/// sentence, and pieces drawn over each other shift.
+const GRIDS: &str = "show std.math.mat: std.math.display; \
+                     show std.math.vec: std.math.display; \
+                     show std.math.cases: std.math.display;";
+
 /// The value of the metadata that marks a formula's baseline.
 const BASELINE_MARK: &str = "chartographer-baseline";
 
@@ -229,16 +255,9 @@ fn find_marks(frame: &Frame, top: f64, marks: &mut Vec<f64>) {
         }
     }
 }
-/// Rules that keep what is in a matrix, vector or cases the size it is when the
-/// formula is on its own. Typst shrinks it to the size of a subscript in a
-/// sentence, and pieces drawn over each other shift.
-const GRIDS: &str = "show std.math.mat: std.math.display; \
-                     show std.math.vec: std.math.display; \
-                     show std.math.cases: std.math.display;";
 
-
-/// A single-file world: the formula is the only source, and no other files are
-/// reachable.
+/// A world of two files: the formula, and `graph.typ`, which it can import. No
+/// others are reachable.
 struct MathWorld<'a> {
     renderer: &'a Renderer,
     source: Source,
@@ -260,6 +279,8 @@ impl World for MathWorld<'_> {
     fn source(&self, id: FileId) -> FileResult<Source> {
         if id == self.source.id() {
             Ok(self.source.clone())
+        } else if id == self.renderer.graph.id() {
+            Ok(self.renderer.graph.clone())
         } else {
             Err(FileError::AccessDenied)
         }
@@ -341,6 +362,22 @@ mod tests {
     }
 
     #[test]
+    fn grids_are_one_size_in_both_styles() {
+        let r = Renderer::new();
+        let size = |math, style| -> [f64; 2] {
+            let svg = r.render_math(file("a"), "", math, style).unwrap().light;
+            let get = |name| svg.split_once(name).unwrap().1.split_once("pt").unwrap().0.parse().unwrap();
+            [get(" width=\""), get(" height=\"")]
+        };
+        for math in ["mat(delim: #none, a > 0, f'; c, d)", "vec(a, b)", "cases(a, b)"] {
+            let [display, inline] = [MathStyle::Display, MathStyle::Inline].map(|style| size(math, style));
+            // Only the side margins differ.
+            assert!((display[0] - inline[0] - 6.0).abs() < 0.01, "{math}: {display:?} {inline:?}");
+            assert!((display[1] - inline[1]).abs() < 0.01, "{math}: {display:?} {inline:?}");
+        }
+    }
+
+    #[test]
     fn finds_the_baseline_of_one_line() {
         let r = Renderer::new();
         let baseline = |math| r.render_math(file("a"), "", math, MathStyle::Inline).unwrap().baseline;
@@ -360,23 +397,51 @@ mod tests {
     }
 
     #[test]
-    fn renders_empty_formula() {
-    #[test]
-    fn grids_are_one_size_in_both_styles() {
+    fn draws_graphs() {
         let r = Renderer::new();
-        let size = |math, style| -> [f64; 2] {
-            let svg = r.render_math(file("a"), "", math, style).unwrap().light;
-            let get = |name| svg.split_once(name).unwrap().1.split_once("pt").unwrap().0.parse().unwrap();
-            [get(" width=\""), get(" height=\"")]
-        };
-        for math in ["mat(delim: #none, a > 0, f'; c, d)", "vec(a, b)", "cases(a, b)"] {
-            let [display, inline] = [MathStyle::Display, MathStyle::Inline].map(|style| size(math, style));
-            // Only the side margins differ.
-            assert!((display[0] - inline[0] - 6.0).abs() < 0.01, "{math}: {display:?} {inline:?}");
-            assert!((display[1] - inline[1]).abs() < 0.01, "{math}: {display:?} {inline:?}");
+        let render = |math: &str, style| r.render_math(file("a"), "#let dot = 1", math, style);
+        for style in [MathStyle::Display, MathStyle::Inline] {
+            render(GRAPH_TEMPLATE, style).unwrap();
         }
+        let graph = |body: &str| render(&format!("#import \"graph.typ\": *\n#graph({body})"), MathStyle::Display);
+        for body in [
+            "",
+            "plot(x => x * x)",
+            "x: (-3, 3), y: (-4, 4), numbers: 1, plot(x => 1 / x, label: $1 / x$, at: 1), plot(x => 2)",
+            "area(x => x, 1, 2, to: x => x * x), boxes(x => x, 0, 4, 4, from: \"middle\"), traps(x => x, 0, 4, 2)",
+            "x: (-1, 8), y: (-3, 3), grid: 1, names: ($x$, $y$), plot(pieces((0, 2), (4, -2), parabola((4, -2), (6, 2)), (8, 2)), label: $f$, at: 0, arrows: \"both\")",
+            "plot(pieces(parabola((1, 0), (0, 1), (3, 4)), (3, 1), until(4, x => 3 / x)))",
+            "area(pieces((0, 1), (2, 3)), 0, 2)",
+            "mark(1, 2, label: $P$, side: right, open: true), tick(2, label: $c$), ytick(1)",
+        ] {
+            assert!(graph(body).is_ok(), "{body}: {:?}", graph(body));
+        }
+        // A jump leaves a gap (two strokes), a steep climb does not.
+        let curves = |f: &str| graph(&format!("y: (-3, 3), plot({f})")).unwrap().light.matches("#3a9a2a").count();
+        assert_eq!(curves("x => if x <= 2 { 2 } else { -2 }"), 2);
+        assert_eq!(curves("x => 2 * calc.tanh(40 * (x - 2.01))"), 1);
+        assert_eq!(curves("pieces((1, 2), (2, 2), (2, -2), (3, -2))"), 2);
+        for (body, why) in [
+            ("plot(pieces((0, 0), parabola((1, -1), (3, 2))))", "it passes (0, −0.25), not (0, 0)"),
+            ("plot(pieces((0, 0), parabola((1, 0), (3, 0))))", "level with the vertex"),
+            ("plot(pieces((2, 0), (1, 0)))", "left to right"),
+            ("plot(pieces(parabola((1, 0), (3, 4))))", "starts with a point"),
+            ("area(pieces((0, 1), (2, 3)), 0, 3)", "undefined at x = 2.0"),
+        ] {
+            let e = graph(body).unwrap_err();
+            assert!(e[0].message.contains(why), "{body}: {e:?}");
+        }
+        // Mistakes are shown where they are in the snippet, not in graph.typ.
+        let wrong = "#import \"graph.typ\": *\n#let f = through((1, 1), (0, 0))\n#graph(plot(f))";
+        let e = &render(wrong, MathStyle::Display).unwrap_err()[0];
+        assert!(e.message.contains("left to right"), "{e:?}");
+        assert!(wrong[e.range.clone().unwrap()].starts_with("through("), "{e:?}");
+        // Nothing else can be imported.
+        assert!(render("#import \"other.typ\": *", MathStyle::Display).is_err());
     }
 
+    #[test]
+    fn renders_empty_formula() {
         assert!(Renderer::new().render_math(file("a"), "", "", MathStyle::Display).is_ok());
         assert!(Renderer::new().render_math(file("a"), "", "", MathStyle::Inline).is_ok());
     }

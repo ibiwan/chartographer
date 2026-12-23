@@ -91,7 +91,8 @@ function onClose(mayClose) {
 const COMMANDS = {
   math: { kind: "formula", role: "equation" },
   section: { kind: "document", role: "section" },
-  chart: { kind: "graphic", role: "chart" },
+  graph: { kind: "graph", role: "graph" }, // typed as text
+  draw: { kind: "graphic", role: "drawing" }, // an SVG, in an outside app
 };
 
 function confirmAction(text, title, okLabel) {

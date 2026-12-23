@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use chartographer_corpus::git::Change;
 use chartographer_corpus::{Corpus, Entry, Import, Kind, MARKER, Peek, is_id};
-use chartographer_render::{Owner, Renderer, markdown};
+use chartographer_render::{GRAPH_TEMPLATE, Owner, Renderer, markdown};
 use documents::{Claim, Documents, OpenDocument};
 use render_queue::{Job, JobKind, RenderQueue, RenderResult};
 use serde::Serialize;
@@ -303,8 +303,8 @@ struct Created {
     tag_error: Option<String>,
 }
 
-/// Create an empty file with a fresh id and commit it. `kind` is "formula" or
-/// "document".
+/// Create a file with a fresh id and commit it. `kind` is "formula", "document",
+/// "graphic" (a drawing) or "graph" (a formula that draws one).
 #[tauri::command]
 ///
 /// `tags` (from an @@ command) are applied before the commit, so the file is
@@ -322,6 +322,11 @@ fn create_file(
         "formula" => Kind::Formula,
         "document" => Kind::Document,
         "graphic" => Kind::Graphic,
+        // A formula that draws a graph.
+        "graph" => {
+            text = text.or(Some(GRAPH_TEMPLATE.to_owned()));
+            Kind::Formula
+        }
         other => return Err(format!("cannot create a file of kind {other:?}")),
     };
     let corpus = current.get()?;
