@@ -55,16 +55,19 @@ impl<'a> Composer<'a> {
         Some(self.snippet(id, alt).unwrap_or_else(|why| placeholder(id, alt, &why)))
     }
 
-    fn formula(&self, id: &str, text: &str, alt: &str, style: MathStyle) -> Result<String, String> {
+    /// A formula's picture, and CSS to put its baseline on that of the text
+    /// around it.
+    fn formula(&self, id: &str, text: &str, alt: &str, style: MathStyle) -> Result<(String, String), String> {
         let prelude = self.prelude.as_ref().map_err(|e| format!("math prelude: {e}"))?;
         let r = self.renderer.render_math(Owner::File(id.to_owned()), prelude, text, style).map_err(|diags| {
             diags.first().map_or("could not render".into(), |d| d.message.clone())
         })?;
         let width = match style {
             MathStyle::Display => None,
-            MathStyle::Inline => svg_width(&r.light).map(|w| w / TEXT_SIZE * INLINE_SIZE),
+            MathStyle::Inline => svg_width(&r.light).map(to_ems),
         };
-        Ok(picture(&r.light, &r.dark, alt, width))
+        let css = r.baseline.map_or(String::new(), |b| format!("vertical-align:{:.3}em", -to_ems(b)));
+        Ok((picture(&r.light, &r.dark, alt, width), css))
     }
 
     fn snippet(&mut self, id: &str, alt: &str) -> Result<Embed, String> {
@@ -83,10 +86,13 @@ impl<'a> Composer<'a> {
         }
         let text = self.corpus.read(&name).map_err(|e| e.to_string())?;
         let mut inline_body = None;
+        let mut inline_style = String::new();
         let body = match kind {
             Kind::Formula => {
-                inline_body = Some(self.formula(id, &text, alt, MathStyle::Inline)?);
-                self.formula(id, &text, alt, MathStyle::Display)?
+                let (picture, css) = self.formula(id, &text, alt, MathStyle::Inline)?;
+                inline_body = Some(picture);
+                inline_style = css;
+                self.formula(id, &text, alt, MathStyle::Display)?.0
             }
             Kind::Document => {
                 self.stack.push(id.to_owned());
@@ -114,6 +120,7 @@ impl<'a> Composer<'a> {
             class: format!("embed {class}"),
             body,
             inline_body,
+            inline_style,
         })
     }
 }
@@ -121,6 +128,11 @@ impl<'a> Composer<'a> {
 /// The size of a formula in a sentence, as a multiple of the text around it. A
 /// little over 1, as the math font has smaller lowercase letters than the page's.
 const INLINE_SIZE: f64 = 1.1;
+
+/// A length in a formula, in points, as ems of the text around it.
+fn to_ems(points: f64) -> f64 {
+    points / TEXT_SIZE * INLINE_SIZE
+}
 
 /// The width of an SVG from Typst, in points.
 fn svg_width(svg: &str) -> Option<f64> {
@@ -147,6 +159,7 @@ fn placeholder(id: &str, alt: &str, why: &str) -> Embed {
         attributes: attributes(id, why),
         class: "embed embed-error".into(),
         inline_body: Some(body.clone()),
+        inline_style: String::new(),
         body,
     }
 }
@@ -209,6 +222,7 @@ mod tests {
         let files = [("aaaaa1.typ", "k = 0")];
         let html = render(&files, None, "from ![k](aaaaa1) on\n");
         assert!(html.contains("<img alt=\"k\" style=\"width:"), "{html}");
+        assert!(html.contains("title=\"k\" style=\"vertical-align:-0."), "{html}");
         let html = render(&files, None, "![k](aaaaa1)\n");
         assert!(html.contains("<img alt=\"k\" src="), "{html}");
         assert_eq!(svg_width("<svg viewBox=\"0 0 3 1\" width=\"32.5pt\" height=\"9pt\">"), Some(32.5));

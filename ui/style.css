@@ -281,8 +281,8 @@ button:disabled { opacity: 0.45; cursor: default; }
 .document .embed.graphic { text-align: center; margin: 0.8em 0; }
 .document .embed.graphic img, img.graphic { max-width: 100%; }
 /* Embeds with words on their line in the source: placed like a character, any
-   size, centered on the text's middle (snippets do not say where their own
-   baseline is). Tall ones push the lines apart. */
+   size. One-line formulas come with a style that puts them on its baseline;
+   anything else is centered on its middle. Tall ones push the lines apart. */
 .document .embed.inline { display: inline-block; margin: 0; padding: 0; max-width: 100%; vertical-align: middle; }
 .document .embed.inline img { max-width: 100%; height: auto; }
 .document .embed-error.inline { padding: 0 6px; }

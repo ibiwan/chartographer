@@ -35,6 +35,8 @@ pub struct Embed {
     /// The body to use in a sentence, if it can go in one. It must have no
     /// block elements, which cannot be inside a paragraph.
     pub inline_body: Option<String>,
+    /// CSS for its element in a sentence, if it needs any.
+    pub inline_style: String,
 }
 
 impl Embed {
@@ -44,8 +46,12 @@ impl Embed {
     }
 
     fn inline(self, body: &str) -> String {
-        let Embed { attributes, class, .. } = self;
-        format!("<span class=\"{class} inline\" {attributes}>{body}</span>")
+        let Embed { attributes, class, inline_style, .. } = self;
+        let style = match inline_style.as_str() {
+            "" => String::new(),
+            css => format!(" style=\"{css}\""),
+        };
+        format!("<span class=\"{class} inline\" {attributes}{style}>{body}</span>")
     }
 }
 
@@ -285,6 +291,7 @@ mod tests {
                 class: "embed".into(),
                 body: alt.to_owned(),
                 inline_body: (dest == "abc123").then(|| alt.to_owned()),
+                inline_style: String::new(),
             })
         });
         html.replace("<div class=\"embed\" id>", "[")

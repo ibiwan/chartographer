@@ -12,7 +12,9 @@ use std::ops::Range;
 use std::sync::Mutex;
 
 use typst::diag::{FileError, FileResult, Severity};
-use typst::foundations::{Bytes, Datetime, Duration};
+use typst::foundations::{Bytes, Datetime, Duration, IntoValue};
+use typst::introspection::{MetadataElem, Tag};
+use typst::layout::{Frame, FrameItem};
 use typst::syntax::{FileId, Source};
 use typst::text::{Font, FontBook};
 use typst::utils::{LazyHash, hash128};
@@ -57,6 +59,9 @@ struct Cached {
 pub struct Rendered {
     pub light: String,
     pub dark: String,
+    /// How far the baseline is above the bottom edge, in points. Only for a
+    /// formula in a sentence, and only if it is one line.
+    pub baseline: Option<f64>,
 }
 
 /// A compile error, with its byte range in the caller's math text when the
@@ -113,8 +118,9 @@ impl Renderer {
         if let Some(hit) = self.cache.lock().unwrap().get(&key).filter(|c| c.from == from) {
             return Ok(hit.rendered.clone());
         }
-        let result = self.render_one(prelude, math, style, LIGHT_FILL).and_then(|light| {
-            Ok(Rendered { light, dark: self.render_one(prelude, math, style, DARK_FILL)? })
+        let result = self.render_one(prelude, math, style, LIGHT_FILL).and_then(|(light, baseline)| {
+            let (dark, _) = self.render_one(prelude, math, style, DARK_FILL)?;
+            Ok(Rendered { light, dark, baseline })
         });
         let mut cache = self.cache.lock().unwrap();
         match &result {
@@ -130,7 +136,14 @@ impl Renderer {
         self.cache.lock().unwrap().retain(|(owner, _), _| live(owner));
     }
 
-    fn render_one(&self, prelude: &str, math: &str, style: MathStyle, fill: &str) -> Result<String, Vec<Diagnostic>> {
+    /// One SVG, and its [`Rendered::baseline`].
+    fn render_one(
+        &self,
+        prelude: &str,
+        math: &str,
+        style: MathStyle,
+        fill: &str,
+    ) -> Result<(String, Option<f64>), Vec<Diagnostic>> {
         // Room for ink that sticks out of its box; in a sentence it adds to the
         // spaces between words, so less at the sides.
         let margin = match style {
@@ -146,9 +159,16 @@ impl Renderer {
         // those to the height of a text line, which would clip tall formulas.
         // The math ends with a line break, or a `//` comment on its last line
         // would take in what closes it.
+        // The markers around it have no size, and sit on the baselines of its
+        // first and last lines. They are outside its own `$…$` so that it still
+        // reads the same, mistakes included.
+        let mark = format!("std.metadata(\"{BASELINE_MARK}\")");
         let (open, close) = match style {
-            MathStyle::Display => ("\n$ ", "\n$\n"),
-            MathStyle::Inline => ("\n#std.math.equation(block: true, std.math.inline($ ", "\n$.body))\n"),
+            MathStyle::Display => ("\n$ ".to_owned(), "\n$\n".to_owned()),
+            MathStyle::Inline => (
+                format!("\n#std.math.equation(block: true, {mark} + std.math.inline($ "),
+                format!("\n$.body) + {mark})\n"),
+            ),
         };
         let offset = prelude_at + prelude.len() + open.len();
         let text = format!("{setup}{prelude}{open}{math}{close}");
@@ -180,7 +200,33 @@ impl Renderer {
         let page = doc.pages().first().ok_or_else(|| {
             vec![Diagnostic { message: "no output page".into(), range: None }]
         })?;
-        Ok(typst_svg::svg(page, &Default::default()))
+        let mut marks = vec![];
+        find_marks(&page.frame, 0.0, &mut marks);
+        let baseline = match marks[..] {
+            [first, last] if (first - last).abs() < 0.01 => Some(page.frame.height().to_pt() - first),
+            _ => None,
+        };
+        Ok((typst_svg::svg(page, &Default::default()), baseline))
+    }
+}
+
+/// The value of the metadata that marks a formula's baseline.
+const BASELINE_MARK: &str = "chartographer-baseline";
+
+/// The heights of the baseline marks in a frame, in points from the page's top.
+fn find_marks(frame: &Frame, top: f64, marks: &mut Vec<f64>) {
+    for (pos, item) in frame.items() {
+        let y = top + pos.y.to_pt();
+        match item {
+            FrameItem::Group(group) => find_marks(&group.frame, y, marks),
+            FrameItem::Tag(Tag::Start(content, _)) => {
+                let value = content.to_packed::<MetadataElem>().map(|m| &m.value);
+                if value == Some(&BASELINE_MARK.into_value()) {
+                    marks.push(y);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -284,6 +330,25 @@ mod tests {
         for style in [MathStyle::Display, MathStyle::Inline] {
             let render = |math| r.render_math(file("a"), "", math, style).unwrap().light;
             assert_eq!(render("x^2 // the square"), render("x^2"));
+        }
+    }
+
+    #[test]
+    fn finds_the_baseline_of_one_line() {
+        let r = Renderer::new();
+        let baseline = |math| r.render_math(file("a"), "", math, MathStyle::Inline).unwrap().baseline;
+        // Nothing below it but the margin.
+        assert!((baseline("k = 1").unwrap() - 2.0).abs() < 0.5, "{:?}", baseline("k = 1"));
+        assert!(baseline("y").unwrap() > baseline("x").unwrap() + 2.0);
+        assert!(baseline("a / b").unwrap() > baseline("y").unwrap());
+        assert!(baseline("a & b").is_some());
+        // Several lines have no one baseline.
+        assert_eq!(baseline("a \\ b"), None);
+        assert_eq!(baseline("a &= b \\ &= c"), None);
+        assert_eq!(r.render_math(file("a"), "", "x", MathStyle::Display).unwrap().baseline, None);
+        // Mistakes at the edges are still mistakes.
+        for math in ["^2", "x_"] {
+            assert!(r.render_math(file("a"), "", math, MathStyle::Inline).is_err(), "{math}");
         }
     }
 
