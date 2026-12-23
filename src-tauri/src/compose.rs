@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use chartographer_corpus::{Corpus, Kind, is_id};
-use chartographer_render::{MathStyle, Owner, Renderer, graphic, markdown};
+use chartographer_render::{MathStyle, Owner, Renderer, TEXT_SIZE, graphic, markdown};
 use markdown::{Embed, escape};
 
 pub struct Composer<'a> {
@@ -60,7 +60,11 @@ impl<'a> Composer<'a> {
         let r = self.renderer.render_math(Owner::File(id.to_owned()), prelude, text, style).map_err(|diags| {
             diags.first().map_or("could not render".into(), |d| d.message.clone())
         })?;
-        Ok(picture(&r.light, &r.dark, alt))
+        let width = match style {
+            MathStyle::Display => None,
+            MathStyle::Inline => svg_width(&r.light).map(|w| w / TEXT_SIZE * INLINE_SIZE),
+        };
+        Ok(picture(&r.light, &r.dark, alt, width))
     }
 
     fn snippet(&mut self, id: &str, alt: &str) -> Result<Embed, String> {
@@ -93,7 +97,7 @@ impl<'a> Composer<'a> {
             Kind::Text => format!("<pre>{}</pre>", escape(&text)),
             // As an image, so nothing in the SVG can run.
             Kind::Graphic => {
-                let picture = picture(&text, &graphic::dark(&text), alt);
+                let picture = picture(&text, &graphic::dark(&text), alt, None);
                 inline_body = Some(picture.clone());
                 picture
             }
@@ -114,12 +118,22 @@ impl<'a> Composer<'a> {
     }
 }
 
-/// An image with a light and a dark version. As an image, so nothing in the
-/// SVG can run.
-fn picture(light: &str, dark: &str, alt: &str) -> String {
+/// The size of a formula in a sentence, as a multiple of the text around it. A
+/// little over 1, as the math font has smaller lowercase letters than the page's.
+const INLINE_SIZE: f64 = 1.1;
+
+/// The width of an SVG from Typst, in points.
+fn svg_width(svg: &str) -> Option<f64> {
+    svg.split_once(" width=\"")?.1.split_once("pt\"")?.0.parse().ok()
+}
+
+/// An image with a light and a dark version, at its own size or `width` ems
+/// wide. As an image, so nothing in the SVG can run.
+fn picture(light: &str, dark: &str, alt: &str, width: Option<f64>) -> String {
+    let style = width.map_or(String::new(), |w| format!(" style=\"width:{w:.3}em\""));
     format!(
         "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"{}\">\
-         <img alt=\"{}\" src=\"{}\"></picture>",
+         <img alt=\"{}\"{style} src=\"{}\"></picture>",
         svg_url(dark),
         escape(alt),
         svg_url(light),
@@ -188,6 +202,16 @@ mod tests {
         assert!(html.contains(r#"<div class="embed document" data-id="bbbbb2" title="bbbbb2"><p>inner <em>em</em></p>"#));
         assert!(html.contains("<pre>a &lt; b</pre>"));
         assert!(html.contains(r#"<img src="cat.png" alt="cat" />"#));
+    }
+
+    #[test]
+    fn formulas_in_a_sentence_scale_with_its_text() {
+        let files = [("aaaaa1.typ", "k = 0")];
+        let html = render(&files, None, "from ![k](aaaaa1) on\n");
+        assert!(html.contains("<img alt=\"k\" style=\"width:"), "{html}");
+        let html = render(&files, None, "![k](aaaaa1)\n");
+        assert!(html.contains("<img alt=\"k\" src="), "{html}");
+        assert_eq!(svg_width("<svg viewBox=\"0 0 3 1\" width=\"32.5pt\" height=\"9pt\">"), Some(32.5));
     }
 
     #[test]

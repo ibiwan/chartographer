@@ -23,6 +23,9 @@ use typst_layout::PagedDocument;
 const LIGHT_FILL: &str = "#1b1b1f";
 const DARK_FILL: &str = "#e6e6ea";
 
+/// The size formulas are set at, in points.
+pub const TEXT_SIZE: f64 = 16.0;
+
 /// How a formula is set, as Typst names the styles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MathStyle {
@@ -128,9 +131,15 @@ impl Renderer {
     }
 
     fn render_one(&self, prelude: &str, math: &str, style: MathStyle, fill: &str) -> Result<String, Vec<Diagnostic>> {
+        // Room for ink that sticks out of its box; in a sentence it adds to the
+        // spaces between words, so less at the sides.
+        let margin = match style {
+            MathStyle::Display => "4pt",
+            MathStyle::Inline => "(x: 1pt, y: 2pt)",
+        };
         let setup = format!(
-            "#set page(width: auto, height: auto, margin: 4pt, fill: none)\n\
-             #set text(fill: rgb(\"{fill}\"), size: 16pt)\n"
+            "#set page(width: auto, height: auto, margin: {margin}, fill: none)\n\
+             #set text(fill: rgb(\"{fill}\"), size: {TEXT_SIZE}pt)\n"
         );
         let prelude_at = setup.len();
         // Inline style inside a block equation, not a `$…$` one: Typst cuts
