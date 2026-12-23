@@ -275,28 +275,34 @@ button:disabled { opacity: 0.45; cursor: default; }
 .document dt { grid-column: 1; min-width: 0; overflow-wrap: anywhere; }
 .document dd { grid-column: 2; min-width: 0; margin: 0; }
 .document :is(dt, dd) > :last-child { margin-bottom: 0; }
-/* Embedded snippets (![alt](id)): blocks, otherwise styled like the rest. */
-.document .embed.formula { text-align: center; margin: 0.8em 0; }
+/* Embedded snippets (![alt](id)) and $$equations$$: blocks, otherwise styled like the rest. */
+.document :is(.embed.formula, .math) { text-align: center; margin: 0.8em 0; }
 /* Drawings keep their own background, transparent if they have none. */
 .document .embed.graphic { text-align: center; margin: 0.8em 0; }
 .document .embed.graphic img, img.graphic { max-width: 100%; }
-/* Embeds with words on their line in the source: placed like a character, any
+/* $Equations$, and embeds with words on their line in the source: placed like a character, any
    size. One-line formulas come with a style that puts them on its baseline;
    anything else is centered on its middle. Tall ones push the lines apart. */
-.document .embed.inline { display: inline-block; margin: 0; padding: 0; max-width: 100%; vertical-align: middle; }
-.document .embed.inline img { max-width: 100%; height: auto; }
+.document :is(.embed, .math).inline { display: inline-block; margin: 0; padding: 0; max-width: 100%; vertical-align: middle; }
+.document :is(.embed, .math).inline img { display: inline; max-width: 100%; height: auto; }
+/* The room formulas have for ink outside their box (4pt, see `render_one`) does
+   not count, nor does the line their picture is on: a small one leaves its line
+   as high as the others. */
+.document :is(.embed.formula, .math).inline:not(.embed-error) { margin: -0.275em 0; line-height: 0; }
+/* An error can be long. */
+.document nobr:has(.embed-error) { white-space: normal; }
 .document .embed-error.inline { padding: 0 6px; }
 /* Embeds that share a line in the source: equal columns, never wrapped. What is
    too wide for its column shrinks to fit. */
 .document .embed-row { display: flex; gap: 1.5em; align-items: center; margin: 0.8em 0; }
-.document .embed-row > .embed { flex: 1 1 0; min-width: 0; margin: 0; }
-.document .embed-row > .embed.formula { padding: 0; }
+.document .embed-row > :is(.embed, .math) { flex: 1 1 0; min-width: 0; margin: 0; }
+.document .embed-row > :is(.embed.formula, .math) { padding: 0; }
 .document .embed-row img { max-width: 100%; height: auto; }
 /* Prose reads from the top, so columns with any start there. */
 .document .embed-row:has(> .embed.document, > .embed.text) { align-items: flex-start; }
 /* In a definition list, formulas and drawings line up with the text. */
-.document :is(dt, dd) > .embed:is(.formula, .graphic):not(.inline) { text-align: left; margin: 0; padding: 0; }
-.document :is(dt, dd) > .embed:is(.formula, .graphic) img { margin: 0; max-width: 100%; height: auto; }
+.document :is(dt, dd) > :is(.formula, .graphic, .math):not(.inline) { text-align: left; margin: 0; padding: 0; }
+.document :is(dt, dd) > :is(.formula, .graphic, .math) img { margin: 0; max-width: 100%; height: auto; }
 /* One click on an embed (or its reference) picks it; a double-click opens it. */
 .document .embed { cursor: pointer; border-radius: 3px; }
 .document .embed.picked { outline: 1.5px solid var(--accent); outline-offset: 3px; }

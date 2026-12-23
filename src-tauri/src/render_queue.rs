@@ -37,7 +37,7 @@ pub struct Job {
     pub corpus: Option<Corpus>,
     /// The id of the file being rendered, so it cannot embed itself.
     pub id: Option<String>,
-    /// Whose render this is, for the cache (formulas only).
+    /// Whose render this is, for the cache.
     pub owner: Owner,
 }
 
@@ -142,8 +142,8 @@ fn render(renderer: &Renderer, job: Job) -> RenderResult {
             let errors = vec![ErrorInfo { message: "no corpus is open".into(), start: None, end: None }];
             return RenderResult::Err { seq: job.seq, errors };
         };
-        return match Composer::new(renderer, corpus, &job.prelude, job.id) {
-            Ok(mut composer) => RenderResult::Document { seq: job.seq, html: composer.document(&job.text) },
+        return match Composer::new(renderer, corpus, &job.prelude, job.id, job.owner) {
+            Ok(mut composer) => RenderResult::Document { seq: job.seq, html: composer.render(&job.text) },
             Err(e) => {
                 let message = format!("could not list the corpus for embeds: {e}");
                 RenderResult::Err { seq: job.seq, errors: vec![ErrorInfo { message, start: None, end: None }] }

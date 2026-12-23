@@ -57,6 +57,19 @@ pub enum Owner {
     /// The text being edited in a window, by label. Kept apart from the saved
     /// file, which other documents go on showing meanwhile.
     Window(String),
+    /// An equation written in a document: whose render the document is, and the
+    /// equation's text.
+    Equation(Box<Owner>, String),
+}
+
+impl Owner {
+    /// The file or window this belongs to.
+    pub fn root(&self) -> &Owner {
+        match self {
+            Owner::Equation(document, _) => document.root(),
+            owner => owner,
+        }
+    }
 }
 
 /// A render, and a hash of everything it was made from.

@@ -327,7 +327,7 @@ async function runCommand({ kind, role, text, start, content = null }) {
 }
 
 // Move the selected text to a new math snippet, embedded in its place. Spaces
-// at its ends stay in the document. With nothing selected, the same as @@math.
+// at its ends stay in the document; an $equation$ loses its dollars. With nothing selected, the same as @@math.
 function mathFromSelection() {
   if (entry?.kind !== "document") {
     return setMessage("Math snippets can only be made in a Markdown document", true);
@@ -335,7 +335,7 @@ function mathFromSelection() {
   const selected = editor.value.slice(editor.selectionStart, editor.selectionEnd);
   const text = selected.trim();
   const start = editor.selectionStart + (text ? selected.indexOf(text) : 0);
-  runCommand({ ...COMMANDS.math, text, start, content: text || null });
+  runCommand({ ...COMMANDS.math, text, start, content: text.replace(/^(\$\$?)([^$]+)\1$/, "$2").trim() || null });
 }
 
 editor.addEventListener("input", (e) => {

@@ -1,7 +1,7 @@
 //! Markdown documents.
 //!
 //! Plain CommonMark (plus tables, strikethrough and definition lists) to an
-//! HTML fragment. There is no math syntax: `$` is ordinary text.
+//! HTML fragment, with equations.
 //!
 //! Raw HTML in the Markdown is shown as text, never interpreted.
 //!
@@ -16,18 +16,44 @@
 //!   cannot be inline (prose) are blocks here too, and split the paragraph.
 //!
 //! In a table cell, embeds are always placed as if among words.
+//!
+//! Equations are bare Typst math, also rendered by the caller. `$f$` is always
+//! in the sentence, and counts as words; `$$f$$` is placed like an embed.
+
+use std::borrow::Cow;
 
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
 
-const OPTIONS: Options =
-    Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH).union(Options::ENABLE_DEFINITION_LIST);
+const OPTIONS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_DEFINITION_LIST)
+    .union(Options::ENABLE_MATH);
 
-/// Render a Markdown document to an HTML fragment, with no embeds.
-pub fn to_html(src: &str) -> String {
-    to_html_with(src, &mut |_, _| None)
+/// The source with prices kept from being read as math. The parser wants no
+/// space just inside the dollars; as in Pandoc, no digit may follow them either,
+/// or `$5 (was $6)` would be an equation. The dollar opening one is escaped.
+fn without_prices(src: &str) -> Cow<'_, str> {
+    let mut src = Cow::Borrowed(src);
+    loop {
+        let price = Parser::new_ext(&src, OPTIONS).into_offset_iter().find_map(|(event, at)| {
+            let digit = src[at.end..].starts_with(|c: char| c.is_ascii_digit());
+            (matches!(event, Event::InlineMath(_)) && digit).then_some(at.start)
+        });
+        match price {
+            Some(at) => src.to_mut().insert(at, '\\'),
+            None => return src,
+        }
+    }
 }
 
-/// A snippet to put in a document.
+/// Something in a document that the caller may render.
+pub enum Insert<'a> {
+    Image { target: &'a str, alt: &'a str },
+    /// An equation, without its dollars. `display` if it had two on each side.
+    Math { text: &'a str, display: bool },
+}
+
+/// A snippet or an equation to put in a document.
 pub struct Embed {
     /// Its element's attributes, but for the class: `data-id="…" title="…"`.
     pub attributes: String,
@@ -64,10 +90,11 @@ enum Piece<'a> {
 }
 
 /// Render a Markdown document to an HTML fragment. `embed` is called with each
-/// image's target and alt text; returning an embed puts that in its place, and
-/// `None` leaves an ordinary image.
-pub fn to_html_with(src: &str, embed: &mut dyn FnMut(&str, &str) -> Option<Embed>) -> String {
-    let mut events = Parser::new_ext(src, OPTIONS).map(|event| match event {
+/// image and equation; returning an embed puts that in its place, and `None`
+/// leaves an ordinary image, or an equation's source.
+pub fn to_html_with(src: &str, embed: &mut dyn FnMut(Insert) -> Option<Embed>) -> String {
+    let src = without_prices(src);
+    let mut events = Parser::new_ext(&src, OPTIONS).map(|event| match event {
         // Never pass raw HTML through: show it as text.
         Event::Html(raw) | Event::InlineHtml(raw) => Event::Text(raw),
         other => other,
@@ -90,15 +117,14 @@ pub fn to_html_with(src: &str, embed: &mut dyn FnMut(&str, &str) -> Option<Embed
                     match &e {
                         Event::Start(Tag::Image { .. }) => depth += 1,
                         Event::End(TagEnd::Image) => depth -= 1,
-                        Event::Text(t) | Event::Code(t) => alt.push_str(t),
-                        _ => {}
+                        e => push_alt(&mut alt, e),
                     }
                     image.push(e);
                     if depth == 0 {
                         break;
                     }
                 }
-                match embed(&dest_url, &alt) {
+                match embed(Insert::Image { target: &dest_url, alt: &alt }) {
                     Some(embed) => run.push(Piece::Embed(embed)),
                     None => {
                         let start = Event::Start(Tag::Image { link_type, dest_url, title, id });
@@ -107,6 +133,17 @@ pub fn to_html_with(src: &str, embed: &mut dyn FnMut(&str, &str) -> Option<Embed
                     }
                 }
             }
+            Event::InlineMath(text) => run.push(Piece::Event(match embed(Insert::Math { text: &text, display: false }) {
+                Some(mut math) => {
+                    let body = math.inline_body.take().unwrap_or_default();
+                    Event::InlineHtml(math.inline(&body).into())
+                }
+                None => Event::Text(format!("${text}$").into()),
+            })),
+            Event::DisplayMath(text) => run.push(match embed(Insert::Math { text: &text, display: true }) {
+                Some(math) => Piece::Embed(math),
+                None => Piece::Event(Event::Text(format!("$${text}$$").into())),
+            }),
             e if is_inline(&e) => run.push(Piece::Event(e)),
             block => {
                 let within = match block {
@@ -205,10 +242,48 @@ fn push_text<'a>(out: &mut Vec<Event<'a>>, text: Vec<Event<'a>>, paragraph: bool
     if paragraph {
         out.push(Event::Start(Tag::Paragraph));
     }
-    out.extend(text);
+    out.extend(glue(text));
     if paragraph {
         out.push(Event::End(TagEnd::Paragraph));
     }
+}
+
+/// Keep what touches an embed or equation in a sentence, such as a comma, on its
+/// line: browsers would break there, as at any picture.
+fn glue(text: Vec<Event>) -> Vec<Event> {
+    // The parser splits text at some punctuation: join it first.
+    let mut joined: Vec<Event> = vec![];
+    for event in text {
+        match (joined.last_mut(), event) {
+            (Some(Event::Text(last)), Event::Text(t)) => *last = format!("{last}{t}").into(),
+            (_, e) => joined.push(e),
+        }
+    }
+    let mut out: Vec<Event> = vec![];
+    let mut events = joined.into_iter().peekable();
+    while let Some(event) = events.next() {
+        // The only HTML in a run is what was put in it.
+        let Event::InlineHtml(html) = event else {
+            out.push(event);
+            continue;
+        };
+        let (mut before, mut after) = (String::new(), String::new());
+        if let Some(Event::Text(t)) = out.last_mut() {
+            let kept = t.trim_end_matches(|c: char| !c.is_whitespace()).len();
+            before = escape(&t[kept..]);
+            *t = t[..kept].to_owned().into();
+        }
+        if let Some(Event::Text(t)) = events.peek_mut() {
+            let end = t.find(char::is_whitespace).unwrap_or(t.len());
+            after = escape(&t[..end]);
+            *t = t[end..].to_owned().into();
+        }
+        out.push(Event::InlineHtml(match before.is_empty() && after.is_empty() {
+            true => html,
+            false => format!("<nobr>{before}{html}{after}</nobr>").into(),
+        }));
+    }
+    out
 }
 
 fn is_inline(e: &Event) -> bool {
@@ -234,13 +309,23 @@ fn is_content(e: &Event) -> bool {
     }
 }
 
+/// Add what an event inside an image is to its alt text, equations as written.
+fn push_alt(alt: &mut String, e: &Event) {
+    match e {
+        Event::Text(t) | Event::Code(t) => alt.push_str(t),
+        Event::InlineMath(t) => alt.push_str(&format!("${t}$")),
+        Event::DisplayMath(t) => alt.push_str(&format!("$${t}$$")),
+        _ => {}
+    }
+}
+
 /// The target and alt text of every image in a Markdown document, in order
 /// (embeds among them), as the renderer reads them: not those in code.
 pub fn images(src: &str) -> Vec<(String, String)> {
     let mut images: Vec<(String, String)> = vec![];
     // Images being read, outermost first, as an alt text can hold an image.
     let mut open: Vec<usize> = vec![];
-    for event in Parser::new_ext(src, OPTIONS) {
+    for event in Parser::new_ext(&without_prices(src), OPTIONS) {
         match event {
             Event::Start(Tag::Image { dest_url, .. }) => {
                 open.push(images.len());
@@ -249,12 +334,11 @@ pub fn images(src: &str) -> Vec<(String, String)> {
             Event::End(TagEnd::Image) => {
                 open.pop();
             }
-            Event::Text(t) | Event::Code(t) => {
+            e => {
                 for &i in &open {
-                    images[i].1.push_str(&t);
+                    push_alt(&mut images[i].1, &e);
                 }
             }
-            _ => {}
         }
     }
     images
@@ -298,9 +382,14 @@ pub fn escape(s: &str) -> String {
 mod tests {
     use super::*;
 
-    /// Shows an embed as `[alt]`, `<alt>` in a sentence; `prose1` cannot be inline.
+    /// Shows an embed or equation as `[alt]`, `<alt>` in a sentence; `prose1`
+    /// cannot be inline.
     fn embeds(src: &str) -> String {
-        let html = to_html_with(src, &mut |dest, alt| {
+        let html = to_html_with(src, &mut |insert| {
+            let (dest, alt) = match insert {
+                Insert::Image { target, alt } => (target, alt),
+                Insert::Math { text, .. } => ("abc123", text),
+            };
             ["abc123", "prose1"].contains(&dest).then(|| Embed {
                 attributes: "id".into(),
                 class: "embed".into(),
@@ -315,18 +404,67 @@ mod tests {
             .replace("</div>", "]")
             .replace("<span class=\"embed inline\" id>", "<")
             .replace("</span>", ">")
+            .replace("<nobr>", "")
+            .replace("</nobr>", "")
     }
 
     #[test]
-    fn dollars_are_plain_text() {
-        let html = to_html("cost $5 and $x^2$\n\n$$\ny\n$$\n");
-        assert!(html.contains("cost $5 and $x^2$"));
-        assert!(html.contains("$$\ny\n$$"));
+    fn punctuation_stays_with_equations() {
+        let html = |src| {
+            let html = to_html_with(src, &mut |insert| match insert {
+                Insert::Math { text, .. } => Some(Embed {
+                    attributes: String::new(),
+                    class: String::new(),
+                    body: String::new(),
+                    inline_body: Some(text.to_owned()),
+                    inline_style: String::new(),
+                }),
+                _ => None,
+            });
+            html.replace("<span class=\" inline\" >", "{").replace("</span>", "}")
+        };
+        assert_eq!(html("a [($f$)], \"$g$\" b\n"), "<p>a <nobr>[({f})],</nobr> <nobr>&quot;{g}&quot;</nobr> b</p>\n");
+        assert_eq!(html("a $f$ b *c*$g$\n"), "<p>a {f} b <em>c</em>{g}</p>\n");
+        assert_eq!(html("$f$/$g$.\n"), "<p><nobr>{f}/</nobr><nobr>{g}.</nobr></p>\n");
+    }
+
+    #[test]
+    fn equations() {
+        // One dollar: always in the sentence, even alone on its line.
+        assert_eq!(embeds("so $f$, *or $a_1 * b_1$*\n"), "<p>so <f>, <em>or <a_1 * b_1></em></p>\n");
+        assert_eq!(embeds("$f$\n"), "<p><f></p>\n");
+        assert_eq!(embeds("# On $f$\n"), "<h1>On <f></h1>\n");
+        assert_eq!(embeds("- $f$\n"), "<ul>\n<li><f></li>\n</ul>\n");
+        assert!(embeds("| $f$ | $$g$$ |\n|---|---|\n").contains("<th><f></th><th><g></th>"));
+        // It counts as words for an embed on its line.
+        assert_eq!(embeds("$f$ ![x](abc123)\n"), "<p><f> <x></p>\n");
+        // Two: like an embed.
+        assert_eq!(embeds("one\n$$f$$\ntwo\n"), "<p>one</p>\n[f]\n<p>two</p>\n");
+        assert_eq!(embeds("$$\nf\n$$\n"), "[\nf\n]");
+        assert_eq!(embeds("so $$f$$\n"), "<p>so <f></p>\n");
+        assert_eq!(embeds("$$f$$ ![x](abc123)\n"), "{[f][x]}");
+        // Code is code, and the source is left if nothing renders it.
+        assert_eq!(embeds("`$f$`\n"), "<p><code>$f$</code></p>\n");
+        assert_eq!(to_html_with("$a<b$\n", &mut |_| None), "<p>$a&lt;b$</p>\n");
+    }
+
+    #[test]
+    fn prices_are_not_equations() {
+        for src in ["$5", "$5 and $6", "$5-$6", "$5 (was $6, or $7)", "$ f $", "a $"] {
+            assert_eq!(embeds(src), format!("<p>{src}</p>\n"));
+        }
+        assert_eq!(embeds("\\$f\\$\n"), "<p>$f$</p>\n");
+        assert_eq!(embeds("$5 *was* ($6), so $f$\n"), "<p>$5 <em>was</em> ($6), so <f></p>\n");
+        // What is between two prices is still read, by both readers.
+        let src = "$5 ![x](abc123) ($6)\n";
+        assert_eq!(embeds(src), "<p>$5 <x> ($6)</p>\n");
+        assert_eq!(images(src).len(), 1);
+        assert_eq!(images("![a $f$](abc123)\n"), [("abc123".to_owned(), "a $f$".to_owned())]);
     }
 
     #[test]
     fn raw_html_is_text() {
-        assert!(!to_html("<script>alert(1)</script>\n").contains("<script>"));
+        assert!(!to_html_with("<script>alert(1)</script>\n", &mut |_| None).contains("<script>"));
     }
 
     #[test]

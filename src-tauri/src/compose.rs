@@ -1,4 +1,5 @@
-//! Embedding snippets in Markdown documents by id: `![alt](id)`.
+//! Embedding snippets in Markdown documents by id: `![alt](id)`, and rendering
+//! the equations written in them: `$f$`, `$$f$$`.
 //!
 //! Each embedded snippet is rendered on its own and its finished HTML placed
 //! as a block, so nothing in it can change the formatting around it. A
@@ -6,11 +7,11 @@
 //! circular reference, a render error) becomes a visible placeholder saying
 //! why, and the rest of the document still renders.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chartographer_corpus::{Corpus, Kind, is_id};
 use chartographer_render::{MathStyle, Owner, Renderer, TEXT_SIZE, graphic, markdown};
-use markdown::{Embed, escape};
+use markdown::{Embed, Insert, escape};
 
 pub struct Composer<'a> {
     renderer: &'a Renderer,
@@ -21,6 +22,10 @@ pub struct Composer<'a> {
     by_id: HashMap<String, Vec<(String, Kind)>>,
     /// Ids being rendered, outermost first, to catch circular references.
     stack: Vec<String>,
+    /// Whose render this is, for the cache.
+    owner: Owner,
+    /// The equations found so far.
+    equations: HashSet<String>,
 }
 
 impl<'a> Composer<'a> {
@@ -30,6 +35,7 @@ impl<'a> Composer<'a> {
         corpus: &'a Corpus,
         prelude: &'a Result<String, String>,
         top: Option<String>,
+        owner: Owner,
     ) -> Result<Self, String> {
         let mut by_id: HashMap<String, Vec<(String, Kind)>> = HashMap::new();
         for entry in corpus.list().map_err(|e| e.to_string())? {
@@ -37,12 +43,58 @@ impl<'a> Composer<'a> {
                 by_id.entry(parsed.id).or_default().push((entry.name, entry.kind));
             }
         }
-        Ok(Self { renderer, corpus, prelude, by_id, stack: top.into_iter().collect() })
+        Ok(Self { renderer, corpus, prelude, by_id, stack: top.into_iter().collect(), owner, equations: HashSet::new() })
+    }
+
+    /// Render the top document. The renderer then forgets the equations that it
+    /// no longer has.
+    pub fn render(&mut self, text: &str) -> String {
+        let html = self.document(text);
+        self.renderer.retain(|owner| match owner {
+            Owner::Equation(document, text) => **document != self.owner || self.equations.contains(text),
+            _ => true,
+        });
+        html
     }
 
     /// Render a Markdown document, with its embeds.
-    pub fn document(&mut self, text: &str) -> String {
-        markdown::to_html_with(text, &mut |target, alt| self.embed(target, alt))
+    fn document(&mut self, text: &str) -> String {
+        markdown::to_html_with(text, &mut |insert| match insert {
+            Insert::Image { target, alt } => self.embed(target, alt),
+            Insert::Math { text, display } => Some(self.equation(text, display)),
+        })
+    }
+
+    /// An equation written in a document. It has no id, so it is not an `embed`
+    /// to the windows, which can be picked and opened.
+    fn equation(&mut self, text: &str, display: bool) -> Embed {
+        self.equations.insert(text.to_owned());
+        let owner = || Owner::Equation(Box::new(self.owner.clone()), text.to_owned());
+        let source = text.trim();
+        let render = || {
+            let (inline, css) = self.formula(owner(), text, source, MathStyle::Inline)?;
+            let block = if display { self.formula(owner(), text, source, MathStyle::Display)?.0 } else { String::new() };
+            Ok::<_, String>((block, inline, css))
+        };
+        match render() {
+            Ok((body, inline, inline_style)) => Embed {
+                attributes: format!("title=\"{}\"", escape(source)),
+                class: "math formula".into(),
+                body,
+                inline_body: Some(inline),
+                inline_style,
+            },
+            Err(why) => {
+                let body = format!("⚠ {}: {}", escape(source), escape(&why));
+                Embed {
+                    attributes: format!("title=\"{}\"", escape(&why)),
+                    class: "math embed-error".into(),
+                    inline_body: Some(body.clone()),
+                    inline_style: String::new(),
+                    body,
+                }
+            }
+        }
     }
 
     /// The snippet for one `![alt](target)`, or `None` if the target is not an id
@@ -57,9 +109,9 @@ impl<'a> Composer<'a> {
 
     /// A formula's picture, and CSS to put its baseline on that of the text
     /// around it.
-    fn formula(&self, id: &str, text: &str, alt: &str, style: MathStyle) -> Result<(String, String), String> {
+    fn formula(&self, owner: Owner, text: &str, alt: &str, style: MathStyle) -> Result<(String, String), String> {
         let prelude = self.prelude.as_ref().map_err(|e| format!("math prelude: {e}"))?;
-        let r = self.renderer.render_math(Owner::File(id.to_owned()), prelude, text, style).map_err(|diags| {
+        let r = self.renderer.render_math(owner, prelude, text, style).map_err(|diags| {
             diags.first().map_or("could not render".into(), |d| d.message.clone())
         })?;
         let width = match style {
@@ -89,10 +141,11 @@ impl<'a> Composer<'a> {
         let mut inline_style = String::new();
         let body = match kind {
             Kind::Formula => {
-                let (picture, css) = self.formula(id, &text, alt, MathStyle::Inline)?;
+                let owner = || Owner::File(id.to_owned());
+                let (picture, css) = self.formula(owner(), &text, alt, MathStyle::Inline)?;
                 inline_body = Some(picture);
                 inline_style = css;
-                self.formula(id, &text, alt, MathStyle::Display)?.0
+                self.formula(owner(), &text, alt, MathStyle::Display)?.0
             }
             Kind::Document => {
                 self.stack.push(id.to_owned());
@@ -194,7 +247,18 @@ mod tests {
         }
         let renderer = Renderer::new();
         let prelude = Ok("#let zed = $z$".to_owned());
-        Composer::new(&renderer, &corpus, &prelude, top.map(str::to_owned)).unwrap().document(text)
+        let owner = Owner::Window("doc-1".into());
+        Composer::new(&renderer, &corpus, &prelude, top.map(str::to_owned), owner).unwrap().render(text)
+    }
+
+    #[test]
+    fn equations_are_rendered_where_they_are() {
+        let files = [("bbbbb2.md", "inner $b$")];
+        let html = render(&files, None, "so $zed$ and $nope$\n\n$$zed^2$$\n\n![](bbbbb2)\n");
+        assert!(html.contains("so <span class=\"math formula inline\" title=\"zed\" style=\"vertical-align:-0."), "{html}");
+        assert!(html.contains("<span class=\"math embed-error inline\" title=\"unknown variable: nope\">⚠ nope: "), "{html}");
+        assert!(html.contains("<div class=\"math formula\" title=\"zed^2\"><picture>"), "{html}");
+        assert!(html.contains("<p>inner <span class=\"math formula inline\" title=\"b\""), "{html}");
     }
 
     #[test]

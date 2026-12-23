@@ -137,9 +137,10 @@ fn listing(app: &AppHandle, corpus: &Corpus) -> Result<Listing, String> {
     // Forget renders of files and windows that are gone.
     let labels: HashSet<String> = entries.iter().map(|e| Corpus::label(&e.name)).collect();
     let docs = app.state::<Documents>();
-    app.state::<Arc<Renderer>>().retain(|owner| match owner {
+    app.state::<Arc<Renderer>>().retain(|owner| match owner.root() {
         Owner::File(label) => labels.contains(label),
         Owner::Window(window) => docs.name_of(window).is_some(),
+        Owner::Equation(..) => false, // never a root
     });
     let (status, git_error) = match corpus.uncommitted() {
         Ok(status) => (Some(status), None),
@@ -869,7 +870,7 @@ fn main() {
                     announce_documents(app);
                 }
                 let closed = Owner::Window(window.label().to_owned());
-                app.state::<Arc<Renderer>>().retain(|owner| *owner != closed);
+                app.state::<Arc<Renderer>>().retain(|owner| *owner.root() != closed);
             }
         })
         .setup(|app| {
