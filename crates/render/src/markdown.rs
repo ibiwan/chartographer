@@ -14,6 +14,8 @@
 //! - only other embeds: side by side with them, in a `div.embed-row`;
 //! - words: in the sentence, like a character, as a `span.inline`. Embeds that
 //!   cannot be inline (prose) are blocks here too, and split the paragraph.
+//!
+//! In a table cell, embeds are always placed as if among words.
 
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
 
@@ -77,8 +79,8 @@ pub fn to_html_with(src: &str, embed: &mut dyn FnMut(&str, &str) -> Option<Embed
     let mut run: Vec<Piece> = Vec::new();
     while let Some(event) = events.next() {
         match event {
-            Event::Start(Tag::Paragraph) => lay_out(&mut out, std::mem::take(&mut run), false),
-            Event::End(TagEnd::Paragraph) => lay_out(&mut out, std::mem::take(&mut run), true),
+            Event::Start(Tag::Paragraph) => lay_out(&mut out, std::mem::take(&mut run), Within::Other),
+            Event::End(TagEnd::Paragraph) => lay_out(&mut out, std::mem::take(&mut run), Within::Paragraph),
             Event::Start(Tag::Image { link_type, dest_url, title, id }) => {
                 // The image's own events, through its end, in case it stays.
                 let mut image = vec![];
@@ -107,19 +109,32 @@ pub fn to_html_with(src: &str, embed: &mut dyn FnMut(&str, &str) -> Option<Embed
             }
             e if is_inline(&e) => run.push(Piece::Event(e)),
             block => {
-                lay_out(&mut out, std::mem::take(&mut run), false);
+                let within = match block {
+                    Event::End(TagEnd::TableCell) => Within::Cell,
+                    _ => Within::Other,
+                };
+                lay_out(&mut out, std::mem::take(&mut run), within);
                 out.push(block);
             }
         }
     }
-    lay_out(&mut out, run, false);
+    lay_out(&mut out, run, Within::Other);
     let mut html_out = String::new();
     html::push_html(&mut html_out, out.into_iter());
     html_out
 }
 
+/// What a run of inline content is the content of.
+#[derive(Clone, Copy, PartialEq)]
+enum Within {
+    Paragraph,
+    Cell,
+    Other,
+}
+
 /// Write out a run of inline content, placing its embeds.
-fn lay_out<'a>(out: &mut Vec<Event<'a>>, run: Vec<Piece<'a>>, paragraph: bool) {
+fn lay_out<'a>(out: &mut Vec<Event<'a>>, run: Vec<Piece<'a>>, within: Within) {
+    let paragraph = within == Within::Paragraph;
     let has_embed = run.iter().any(|p| matches!(p, Piece::Embed(_)));
     if !has_embed {
         // As written, even if empty.
@@ -151,7 +166,7 @@ fn lay_out<'a>(out: &mut Vec<Event<'a>>, run: Vec<Piece<'a>>, paragraph: bool) {
                 text.push(e);
             }
             Piece::Embed(mut embed) => {
-                if worded[line] && let Some(body) = embed.inline_body.take() {
+                if (worded[line] || within == Within::Cell) && let Some(body) = embed.inline_body.take() {
                     text.push(Event::InlineHtml(embed.inline(&body).into()));
                     continue;
                 }
@@ -357,7 +372,16 @@ mod tests {
         let src = "```\n![x](abc123)\n```\n\n| a |\n|---|\n| ![x](abc123) |\n";
         let html = embeds(src);
         assert!(html.contains("<pre><code>![x](abc123)\n</code></pre>"), "{html}");
-        assert!(html.contains("<td>[x]</td>"), "{html}");
+        assert!(html.contains("<td><x></td>"), "{html}");
+    }
+
+    #[test]
+    fn embeds_in_table_cells_are_inline() {
+        let html = embeds("| ![h](abc123) | b |\n|---|---|\n| ![x](abc123) ![y](abc123) | ![p](prose1) |\n");
+        assert!(html.contains("<th><h></th>"), "{html}");
+        assert!(html.contains("<td><x> <y></td><td>[p]</td>"), "{html}");
+        // Not the text after the table.
+        assert!(embeds("| a |\n|---|\n| b |\n\n![x](abc123)\n").ends_with("[x]"));
     }
 
     #[test]
