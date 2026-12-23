@@ -105,7 +105,7 @@
 #let until(x, f) = (kind: "until", x: x, f: f)
 
 /// The curve of f. The label goes beside it at x = at, on the side given.
-/// arrows: "start", "end" or "both" for arrowheads where it begins and ends.
+/// arrows: "start", "end" or "both" for arrowheads that end where it does.
 #let plot(f, label: none, at: auto, side: top, arrows: none, color: auto) = {
   assert(arrows in (none, "start", "end", "both"), message: "plot: arrows is \"start\", \"end\" or \"both\"")
   (kind: "plot", f: f, label: label, at: at, side: side, arrows: arrows, color: color)
@@ -299,23 +299,41 @@
       }
       if stroke.len() > 1 { strokes.push(stroke) }
       let style = (paint: it.color, thickness: 1.6pt, cap: "round", join: "round")
-      place(top + left, box(width: w, height: h, clip: true, for points in strokes { line-through(points, stroke: style) }))
-
-      if it.arrows != none and strokes.len() > 0 {
-        // A head at the first of these points, facing away from the others.
-        let head-at(points) = {
-          let (tx, ty) = P(points.first())
-          let apart(p) = calc.sqrt(calc.pow((P(p).at(0) - tx).pt(), 2) + calc.pow((P(p).at(1) - ty).pt(), 2))
-          let back = points.find(p => apart(p) >= head.pt())
-          if back == none { back = points.last() }
-          let (bx, by) = P(back)
-          let (ux, uy) = ((tx - bx).pt() / apart(back), (ty - by).pt() / apart(back))
-          let at(along, across) = (tx + (ux * along - uy * across) * head, ty + (uy * along + ux * across) * head)
-          place(top + left, curve(fill: it.color, curve.move(at(1.2, 0)), curve.line(at(-0.9, 0.8)), curve.line(at(-0.9, -0.8)), curve.close()))
-        }
-        if it.arrows in ("start", "both") { head-at(strokes.first()) }
-        if it.arrows in ("end", "both") { head-at(strokes.last().rev()) }
+      // An arrowhead with its tip on the first of these points, facing away from
+      // the others: the curve that is left, from inside the head on, and the head.
+      let headed(points) = {
+        let (tx, ty) = P(points.first())
+        let apart(p) = calc.sqrt(calc.pow((P(p).at(0) - tx).pt(), 2) + calc.pow((P(p).at(1) - ty).pt(), 2))
+        let long = 2.1 * head.pt()
+        let back = points.find(p => apart(p) >= long)
+        if back == none { back = points.last() }
+        let (bx, by) = P(back)
+        let (ux, uy) = ((bx - tx).pt() / apart(back), (by - ty).pt() / apart(back))
+        let at(along, across) = (tx + (ux * along - uy * across) * head, ty + (uy * along + ux * across) * head)
+        (
+          points.filter(p => apart(p) >= 0.8 * long),
+          place(top + left, curve(fill: it.color, curve.move(at(0, 0)), curve.line(at(2.1, 0.8)), curve.line(at(2.1, -0.8)), curve.close())),
+        )
       }
+      let heads = ()
+      if strokes.len() > 0 {
+        // Both from the whole curve, before either end is cut short.
+        let (first, last) = (strokes.first(), strokes.last().rev())
+        if it.arrows in ("start", "both") {
+          let (rest, drawn) = headed(first)
+          strokes.first() = strokes.first().filter(p => p in rest)
+          heads.push(drawn)
+        }
+        if it.arrows in ("end", "both") {
+          let (rest, drawn) = headed(last)
+          strokes.last() = strokes.last().filter(p => p in rest)
+          heads.push(drawn)
+        }
+      }
+      place(top + left, box(width: w, height: h, clip: true, for points in strokes {
+        if points.len() > 1 { line-through(points, stroke: style) }
+      }))
+      heads.join()
     }
 
     if names != none {
