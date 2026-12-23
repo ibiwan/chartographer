@@ -135,9 +135,11 @@ impl Renderer {
         let prelude_at = setup.len();
         // Inline style inside a block equation, not a `$…$` one: Typst cuts
         // those to the height of a text line, which would clip tall formulas.
+        // The math ends with a line break, or a `//` comment on its last line
+        // would take in what closes it.
         let (open, close) = match style {
-            MathStyle::Display => ("\n$ ", " $\n"),
-            MathStyle::Inline => ("\n#std.math.equation(block: true, std.math.inline($ ", " $.body))\n"),
+            MathStyle::Display => ("\n$ ", "\n$\n"),
+            MathStyle::Inline => ("\n#std.math.equation(block: true, std.math.inline($ ", "\n$.body))\n"),
         };
         let offset = prelude_at + prelude.len() + open.len();
         let text = format!("{setup}{prelude}{open}{math}{close}");
@@ -265,6 +267,15 @@ mod tests {
         assert!(r.light.starts_with("<svg"));
         assert!(r.dark.starts_with("<svg"));
         assert_ne!(r.light, r.dark);
+    }
+
+    #[test]
+    fn formula_can_end_in_a_comment() {
+        let r = Renderer::new();
+        for style in [MathStyle::Display, MathStyle::Inline] {
+            let render = |math| r.render_math(file("a"), "", math, style).unwrap().light;
+            assert_eq!(render("x^2 // the square"), render("x^2"));
+        }
     }
 
     #[test]
