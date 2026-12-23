@@ -1,7 +1,7 @@
 //! Markdown documents.
 //!
-//! Plain CommonMark (plus tables and strikethrough) to an HTML fragment. There
-//! is no math syntax: `$` is ordinary text.
+//! Plain CommonMark (plus tables, strikethrough and definition lists) to an
+//! HTML fragment. There is no math syntax: `$` is ordinary text.
 //!
 //! Raw HTML in the Markdown is shown as text, never interpreted.
 //!
@@ -16,6 +16,9 @@
 //!   cannot be inline (prose) are blocks here too, and split the paragraph.
 
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
+
+const OPTIONS: Options =
+    Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH).union(Options::ENABLE_DEFINITION_LIST);
 
 /// Render a Markdown document to an HTML fragment, with no embeds.
 pub fn to_html(src: &str) -> String {
@@ -56,8 +59,7 @@ enum Piece<'a> {
 /// image's target and alt text; returning an embed puts that in its place, and
 /// `None` leaves an ordinary image.
 pub fn to_html_with(src: &str, embed: &mut dyn FnMut(&str, &str) -> Option<Embed>) -> String {
-    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
-    let mut events = Parser::new_ext(src, options).map(|event| match event {
+    let mut events = Parser::new_ext(src, OPTIONS).map(|event| match event {
         // Never pass raw HTML through: show it as text.
         Event::Html(raw) | Event::InlineHtml(raw) => Event::Text(raw),
         other => other,
@@ -214,11 +216,10 @@ fn is_content(e: &Event) -> bool {
 /// The target and alt text of every image in a Markdown document, in order
 /// (embeds among them), as the renderer reads them: not those in code.
 pub fn images(src: &str) -> Vec<(String, String)> {
-    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
     let mut images: Vec<(String, String)> = vec![];
     // Images being read, outermost first, as an alt text can hold an image.
     let mut open: Vec<usize> = vec![];
-    for event in Parser::new_ext(src, options) {
+    for event in Parser::new_ext(src, OPTIONS) {
         match event {
             Event::Start(Tag::Image { dest_url, .. }) => {
                 open.push(images.len());
@@ -350,6 +351,20 @@ mod tests {
         let html = embeds(src);
         assert!(html.contains("<pre><code>![x](abc123)\n</code></pre>"), "{html}");
         assert!(html.contains("<td>[x]</td>"), "{html}");
+    }
+
+    #[test]
+    fn definition_lists() {
+        let html = |src| embeds(src).replace('\n', "");
+        assert_eq!(
+            html("a\n: one\n: two\n\nb\n: three\n"),
+            "<dl><dt>a</dt><dd>one</dd><dd>two</dd><dt>b</dt><dd>three</dd></dl>"
+        );
+        // Embeds are placed as they are elsewhere, in terms and definitions.
+        assert_eq!(html("a\n: ![x](abc123)\n"), "<dl><dt>a</dt><dd>[x]</dd></dl>");
+        assert_eq!(html("a\n: so ![x](abc123)\n"), "<dl><dt>a</dt><dd>so <x></dd></dl>");
+        assert_eq!(html("![x](abc123)\n: one\n"), "<dl><dt>[x]</dt><dd>one</dd></dl>");
+        assert_eq!(images("a\n: ![x](abc123)\n"), [("abc123".to_owned(), "x".to_owned())]);
     }
 
     #[test]

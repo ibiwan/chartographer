@@ -265,6 +265,16 @@ button:disabled { opacity: 0.45; cursor: default; }
 .document pre { padding: 8px 10px; background: var(--hover); border-radius: 5px; overflow-x: auto; }
 .document table { border-collapse: collapse; }
 .document th, .document td { border: 1px solid var(--line); padding: 3px 8px; }
+/* Definition lists: a column of terms, as wide as the longest (to a limit), and
+   one of definitions. */
+.document dl {
+  display: grid;
+  grid-template-columns: fit-content(40%) minmax(0, 1fr);
+  gap: 0.3em 1.5em;
+}
+.document dt { grid-column: 1; min-width: 0; overflow-wrap: anywhere; }
+.document dd { grid-column: 2; min-width: 0; margin: 0; }
+.document :is(dt, dd) > :last-child { margin-bottom: 0; }
 /* Embedded snippets (![alt](id)): blocks, otherwise styled like the rest. */
 .document .embed.formula { text-align: center; margin: 0.8em 0; }
 /* Drawings keep their own background, transparent if they have none. */
@@ -284,6 +294,9 @@ button:disabled { opacity: 0.45; cursor: default; }
 .document .embed-row img { max-width: 100%; height: auto; }
 /* Prose reads from the top, so columns with any start there. */
 .document .embed-row:has(> .embed.document, > .embed.text) { align-items: flex-start; }
+/* In a definition list, formulas and drawings line up with the text. */
+.document :is(dt, dd) > .embed:is(.formula, .graphic):not(.inline) { text-align: left; margin: 0; padding: 0; }
+.document :is(dt, dd) > .embed:is(.formula, .graphic) img { margin: 0; max-width: 100%; height: auto; }
 /* One click on an embed (or its reference) picks it; a double-click opens it. */
 .document .embed { cursor: pointer; border-radius: 3px; }
 .document .embed.picked { outline: 1.5px solid var(--accent); outline-offset: 3px; }
