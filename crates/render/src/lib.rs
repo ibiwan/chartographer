@@ -148,7 +148,7 @@ impl Renderer {
         // spaces between words, so less at the sides.
         let margin = match style {
             MathStyle::Display => "4pt",
-            MathStyle::Inline => "(x: 1pt, y: 2pt)",
+            MathStyle::Inline => "(x: 1pt, y: 4pt)",
         };
         let setup = format!(
             "#set page(width: auto, height: auto, margin: {margin}, fill: none)\n\
@@ -166,8 +166,8 @@ impl Renderer {
         let (open, close) = match style {
             MathStyle::Display => ("\n$ ".to_owned(), "\n$\n".to_owned()),
             MathStyle::Inline => (
-                format!("\n#std.math.equation(block: true, {mark} + std.math.inline($ "),
-                format!("\n$.body) + {mark})\n"),
+                format!("\n#{{ {GRIDS} std.math.equation(block: true, {mark} + std.math.inline($ "),
+                format!("\n$.body) + {mark}) }}\n"),
             ),
         };
         let offset = prelude_at + prelude.len() + open.len();
@@ -229,6 +229,13 @@ fn find_marks(frame: &Frame, top: f64, marks: &mut Vec<f64>) {
         }
     }
 }
+/// Rules that keep what is in a matrix, vector or cases the size it is when the
+/// formula is on its own. Typst shrinks it to the size of a subscript in a
+/// sentence, and pieces drawn over each other shift.
+const GRIDS: &str = "show std.math.mat: std.math.display; \
+                     show std.math.vec: std.math.display; \
+                     show std.math.cases: std.math.display;";
+
 
 /// A single-file world: the formula is the only source, and no other files are
 /// reachable.
@@ -338,7 +345,7 @@ mod tests {
         let r = Renderer::new();
         let baseline = |math| r.render_math(file("a"), "", math, MathStyle::Inline).unwrap().baseline;
         // Nothing below it but the margin.
-        assert!((baseline("k = 1").unwrap() - 2.0).abs() < 0.5, "{:?}", baseline("k = 1"));
+        assert!((baseline("k = 1").unwrap() - 4.0).abs() < 0.5, "{:?}", baseline("k = 1"));
         assert!(baseline("y").unwrap() > baseline("x").unwrap() + 2.0);
         assert!(baseline("a / b").unwrap() > baseline("y").unwrap());
         assert!(baseline("a & b").is_some());
@@ -354,6 +361,22 @@ mod tests {
 
     #[test]
     fn renders_empty_formula() {
+    #[test]
+    fn grids_are_one_size_in_both_styles() {
+        let r = Renderer::new();
+        let size = |math, style| -> [f64; 2] {
+            let svg = r.render_math(file("a"), "", math, style).unwrap().light;
+            let get = |name| svg.split_once(name).unwrap().1.split_once("pt").unwrap().0.parse().unwrap();
+            [get(" width=\""), get(" height=\"")]
+        };
+        for math in ["mat(delim: #none, a > 0, f'; c, d)", "vec(a, b)", "cases(a, b)"] {
+            let [display, inline] = [MathStyle::Display, MathStyle::Inline].map(|style| size(math, style));
+            // Only the side margins differ.
+            assert!((display[0] - inline[0] - 6.0).abs() < 0.01, "{math}: {display:?} {inline:?}");
+            assert!((display[1] - inline[1]).abs() < 0.01, "{math}: {display:?} {inline:?}");
+        }
+    }
+
         assert!(Renderer::new().render_math(file("a"), "", "", MathStyle::Display).is_ok());
         assert!(Renderer::new().render_math(file("a"), "", "", MathStyle::Inline).is_ok());
     }
