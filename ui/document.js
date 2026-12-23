@@ -335,6 +335,28 @@ editor.addEventListener("input", (e) => {
   idleTimer = setTimeout(save, IDLE_SAVE_MS);
 });
 
+// Copy with nothing selected takes the caret's whole line, line break included.
+// On a blank line it does nothing, keeping what was copied before.
+function lineToCopy() {
+  if (editor.selectionStart !== editor.selectionEnd) return null;
+  const at = editor.selectionStart;
+  const start = editor.value.lastIndexOf("\n", at - 1) + 1;
+  const end = editor.value.indexOf("\n", at);
+  const line = editor.value.slice(at === 0 ? 0 : start, end < 0 ? undefined : end);
+  return line.trim() ? `${line}\n` : null;
+}
+
+// WebKit turns Copy off when nothing is selected, unless this is canceled.
+editor.addEventListener("beforecopy", (e) => {
+  if (lineToCopy() != null) e.preventDefault();
+});
+editor.addEventListener("copy", (e) => {
+  const line = lineToCopy();
+  if (line == null) return;
+  e.preventDefault();
+  e.clipboardData.setData("text/plain", line);
+});
+
 document.addEventListener("keydown", (e) => {
   const mac = /Mac/.test(navigator.platform || navigator.userAgent);
   const mod = mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
