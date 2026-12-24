@@ -260,6 +260,14 @@ button:disabled { opacity: 0.45; cursor: default; }
 .document :first-child { margin-top: 0; }
 .document code, .document pre {
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+/* Level 5 is as big as the text, 6 a little smaller. Browsers make both smaller
+   still, and an h1 in an article no bigger than an h2. */
+.document h1 { font-size: 1.9em; margin: 0.7em 0; }
+.document h2 { font-size: 1.5em; margin: 0.8em 0; }
+.document h3 { font-size: 1.25em; margin: 1em 0; }
+.document h4 { font-size: 1.1em; margin: 1.2em 0; }
+.document h5 { font-size: 1em; margin: 1.3em 0; }
+.document h6 { font-size: 0.833em; margin: 1.5em 0; }
   font-size: 0.88em;
 }
 .document pre { padding: 8px 10px; background: var(--hover); border-radius: 5px; overflow-x: auto; }

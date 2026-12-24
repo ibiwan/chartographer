@@ -17,12 +17,15 @@
 //!
 //! In a table cell, embeds are always placed as if among words.
 //!
+//! Heading levels are relative: those of an embedded document start one below
+//! the heading it is under. HTML has no level past 6, so deeper ones are 6.
+//!
 //! Equations are bare Typst math, also rendered by the caller. `$f$` is always
 //! in the sentence, and counts as words; `$$f$$` is placed like an embed.
 
 use std::borrow::Cow;
 
-use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
+use pulldown_cmark::{CowStr, Event, HeadingLevel, Options, Parser, Tag, TagEnd, html};
 
 const OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_STRIKETHROUGH)
@@ -48,7 +51,8 @@ fn without_prices(src: &str) -> Cow<'_, str> {
 
 /// Something in a document that the caller may render.
 pub enum Insert<'a> {
-    Image { target: &'a str, alt: &'a str },
+    /// `under` is the level of the heading it is under, 0 if none.
+    Image { target: &'a str, alt: &'a str, under: usize },
     /// An equation, without its dollars. `display` if it had two on each side.
     Math { text: &'a str, display: bool },
 }
@@ -91,8 +95,9 @@ enum Piece<'a> {
 
 /// Render a Markdown document to an HTML fragment. `embed` is called with each
 /// image and equation; returning an embed puts that in its place, and `None`
-/// leaves an ordinary image, or an equation's source.
-pub fn to_html_with(src: &str, embed: &mut dyn FnMut(Insert) -> Option<Embed>) -> String {
+/// leaves an ordinary image, or an equation's source. `under` is the level of the
+/// heading that the document itself is under, 0 if it is on its own.
+pub fn to_html_with(src: &str, under: usize, embed: &mut dyn FnMut(Insert) -> Option<Embed>) -> String {
     let src = without_prices(src);
     let mut events = Parser::new_ext(&src, OPTIONS).map(|event| match event {
         // Never pass raw HTML through: show it as text.
@@ -104,6 +109,8 @@ pub fn to_html_with(src: &str, embed: &mut dyn FnMut(Insert) -> Option<Embed>) -
     // The inline content being read: a paragraph's, or that of a heading, tight
     // list item or table cell. Laid out when the next block event ends it.
     let mut run: Vec<Piece> = Vec::new();
+    // The level of the last heading.
+    let mut heading = under;
     while let Some(event) = events.next() {
         match event {
             Event::Start(Tag::Paragraph) => lay_out(&mut out, std::mem::take(&mut run), Within::Other),
@@ -124,7 +131,7 @@ pub fn to_html_with(src: &str, embed: &mut dyn FnMut(Insert) -> Option<Embed>) -
                         break;
                     }
                 }
-                match embed(Insert::Image { target: &dest_url, alt: &alt }) {
+                match embed(Insert::Image { target: &dest_url, alt: &alt, under: heading }) {
                     Some(embed) => run.push(Piece::Embed(embed)),
                     None => {
                         let start = Event::Start(Tag::Image { link_type, dest_url, title, id });
@@ -146,6 +153,19 @@ pub fn to_html_with(src: &str, embed: &mut dyn FnMut(Insert) -> Option<Embed>) -
             }),
             e if is_inline(&e) => run.push(Piece::Event(e)),
             block => {
+                let block = match block {
+                    Event::Start(Tag::Heading { level, id, classes, attrs }) => {
+                        Event::Start(Tag::Heading { level: lower(level, under), id, classes, attrs })
+                    }
+                    Event::End(TagEnd::Heading(level)) => {
+                        // Nothing is under an empty one, which only makes space.
+                        if run.iter().any(|p| !matches!(p, Piece::Event(e) if !is_content(e))) {
+                            heading = under + level as usize;
+                        }
+                        Event::End(TagEnd::Heading(lower(level, under)))
+                    }
+                    other => other,
+                };
                 let within = match block {
                     Event::End(TagEnd::TableCell) => Within::Cell,
                     _ => Within::Other,
@@ -159,6 +179,11 @@ pub fn to_html_with(src: &str, embed: &mut dyn FnMut(Insert) -> Option<Embed>) -
     let mut html_out = String::new();
     html::push_html(&mut html_out, out.into_iter());
     html_out
+}
+
+/// A heading's level in a document that is under one of level `under`.
+fn lower(level: HeadingLevel, under: usize) -> HeadingLevel {
+    HeadingLevel::try_from(level as usize + under).unwrap_or(HeadingLevel::H6)
 }
 
 /// What a run of inline content is the content of.
@@ -385,9 +410,9 @@ mod tests {
     /// Shows an embed or equation as `[alt]`, `<alt>` in a sentence; `prose1`
     /// cannot be inline.
     fn embeds(src: &str) -> String {
-        let html = to_html_with(src, &mut |insert| {
+        let html = to_html_with(src, 0, &mut |insert| {
             let (dest, alt) = match insert {
-                Insert::Image { target, alt } => (target, alt),
+                Insert::Image { target, alt, .. } => (target, alt),
                 Insert::Math { text, .. } => ("abc123", text),
             };
             ["abc123", "prose1"].contains(&dest).then(|| Embed {
@@ -411,7 +436,7 @@ mod tests {
     #[test]
     fn punctuation_stays_with_equations() {
         let html = |src| {
-            let html = to_html_with(src, &mut |insert| match insert {
+            let html = to_html_with(src, 0, &mut |insert| match insert {
                 Insert::Math { text, .. } => Some(Embed {
                     attributes: String::new(),
                     class: String::new(),
@@ -445,7 +470,7 @@ mod tests {
         assert_eq!(embeds("$$f$$ ![x](abc123)\n"), "{[f][x]}");
         // Code is code, and the source is left if nothing renders it.
         assert_eq!(embeds("`$f$`\n"), "<p><code>$f$</code></p>\n");
-        assert_eq!(to_html_with("$a<b$\n", &mut |_| None), "<p>$a&lt;b$</p>\n");
+        assert_eq!(to_html_with("$a<b$\n", 0, &mut |_| None), "<p>$a&lt;b$</p>\n");
     }
 
     #[test]
@@ -463,8 +488,23 @@ mod tests {
     }
 
     #[test]
+    fn heading_levels_are_relative() {
+        let mut seen = vec![];
+        let src = "![a](x)\n\n# One\n![b](x)\n### *Three*\n![c](x)\n#\n![d](x)\n";
+        let html = to_html_with(src, 4, &mut |insert| {
+            if let Insert::Image { alt, under, .. } = insert {
+                seen.push(format!("{alt}{under}"));
+            }
+            None
+        });
+        assert!(html.contains("<h5>One</h5>") && html.contains("<h6><em>Three</em></h6>"), "{html}");
+        // An empty heading has nothing under it.
+        assert_eq!(seen, ["a4", "b5", "c7", "d7"]);
+    }
+
+    #[test]
     fn raw_html_is_text() {
-        assert!(!to_html_with("<script>alert(1)</script>\n", &mut |_| None).contains("<script>"));
+        assert!(!to_html_with("<script>alert(1)</script>\n", 0, &mut |_| None).contains("<script>"));
     }
 
     #[test]

@@ -46,10 +46,11 @@ impl<'a> Composer<'a> {
         Ok(Self { renderer, corpus, prelude, by_id, stack: top.into_iter().collect(), owner, equations: HashSet::new() })
     }
 
-    /// Render the top document. The renderer then forgets the equations that it
-    /// no longer has.
+    /// Render the top document, with its headings at the levels they have where it
+    /// is embedded. The renderer then forgets the equations that it no longer has.
     pub fn render(&mut self, text: &str) -> String {
-        let html = self.document(text);
+        let under = self.stack.first().map_or(0, |id| self.level_of(id));
+        let html = self.document(text, under);
         self.renderer.retain(|owner| match owner {
             Owner::Equation(document, text) => **document != self.owner || self.equations.contains(text),
             _ => true,
@@ -57,10 +58,25 @@ impl<'a> Composer<'a> {
         html
     }
 
-    /// Render a Markdown document, with its embeds.
-    fn document(&mut self, text: &str) -> String {
-        markdown::to_html_with(text, &mut |insert| match insert {
-            Insert::Image { target, alt } => self.embed(target, alt),
+    /// The level of the heading that a document is under where it is embedded, all
+    /// the way up: the highest, if it is in several places, and 0 if in none.
+    fn level_of(&self, id: &str) -> usize {
+        // Files that cannot be read are left out: their own renders say so.
+        let texts: Vec<(&str, String)> = self
+            .by_id
+            .iter()
+            .flat_map(|(id, files)| files.iter().map(move |(name, kind)| (id, name, kind)))
+            .filter(|(_, _, kind)| matches!(kind, Kind::Document))
+            .filter_map(|(id, name, _)| Some((id.as_str(), self.corpus.read(name).ok()?)))
+            .collect();
+        highest(id, &texts, &mut vec![]).unwrap_or(0)
+    }
+
+    /// Render a Markdown document, with its embeds. `under` is the level of the
+    /// heading it is under.
+    fn document(&mut self, text: &str, under: usize) -> String {
+        markdown::to_html_with(text, under, &mut |insert| match insert {
+            Insert::Image { target, alt, under } => self.embed(target, alt, under),
             Insert::Math { text, display } => Some(self.equation(text, display)),
         })
     }
@@ -99,12 +115,12 @@ impl<'a> Composer<'a> {
 
     /// The snippet for one `![alt](target)`, or `None` if the target is not an id
     /// (an ordinary image).
-    fn embed(&mut self, target: &str, alt: &str) -> Option<Embed> {
+    fn embed(&mut self, target: &str, alt: &str, under: usize) -> Option<Embed> {
         let id = target.trim();
         if !is_id(id) {
             return None;
         }
-        Some(self.snippet(id, alt).unwrap_or_else(|why| placeholder(id, alt, &why)))
+        Some(self.snippet(id, alt, under).unwrap_or_else(|why| placeholder(id, alt, &why)))
     }
 
     /// A formula's picture, and CSS to put its baseline on that of the text
@@ -122,7 +138,7 @@ impl<'a> Composer<'a> {
         Ok((picture(&r.light, &r.dark, alt, width), css))
     }
 
-    fn snippet(&mut self, id: &str, alt: &str) -> Result<Embed, String> {
+    fn snippet(&mut self, id: &str, alt: &str, under: usize) -> Result<Embed, String> {
         let (name, kind) = match self.by_id.get(id).map(Vec::as_slice) {
             None | Some([]) => return Err("no file has this id".into()),
             Some([one]) => one.clone(),
@@ -149,7 +165,7 @@ impl<'a> Composer<'a> {
             }
             Kind::Document => {
                 self.stack.push(id.to_owned());
-                let html = self.document(&text);
+                let html = self.document(&text, under);
                 self.stack.pop();
                 html
             }
@@ -176,6 +192,32 @@ impl<'a> Composer<'a> {
             inline_style,
         })
     }
+}
+
+/// [`Composer::level_of`] among documents given by id and text, or `None` if
+/// nothing embeds it but itself. `below` holds the documents it was reached from.
+fn highest(id: &str, texts: &[(&str, String)], below: &mut Vec<String>) -> Option<usize> {
+    below.push(id.to_owned());
+    let mut levels = vec![];
+    for (caller, text) in texts {
+        if below.iter().any(|b| b == caller) || !text.contains(id) {
+            continue;
+        }
+        let mut here: Option<usize> = None;
+        markdown::to_html_with(text, 0, &mut |insert| {
+            if let Insert::Image { target, under, .. } = insert
+                && target.trim() == id
+            {
+                here = Some(here.map_or(under, |h| h.min(under)));
+            }
+            None
+        });
+        if let Some(here) = here {
+            levels.push(here + highest(caller, texts, below).unwrap_or(0));
+        }
+    }
+    below.pop();
+    levels.into_iter().min()
 }
 
 /// The size of a formula in a sentence, as a multiple of the text around it. A
@@ -290,6 +332,32 @@ mod tests {
         let html = render(&files, None, "![k](aaaaa1)\n");
         assert!(html.contains("<img alt=\"k\" src="), "{html}");
         assert_eq!(svg_width("<svg viewBox=\"0 0 3 1\" width=\"32.5pt\" height=\"9pt\">"), Some(32.5));
+    }
+
+    #[test]
+    fn headings_nest_through_embeds() {
+        let files = [("aaaaa1.md", "# Problem\n\n![](bbbbb2)"), ("bbbbb2.md", "# Part")];
+        let html = render(&files, None, "![](bbbbb2)\n\n# Unit\n\n## Section\n\n![](aaaaa1)\n");
+        for part in ["<h1>Part</h1>", "<h2>Section</h2>", "<h3>Problem</h3>", "<h4>Part</h4>"] {
+            assert!(html.contains(part), "{part}: {html}");
+        }
+    }
+
+    #[test]
+    fn a_document_alone_has_the_levels_it_has_where_it_is_embedded() {
+        let mut files = vec![
+            ("aaaaa1.md", "# Book\n\n## Unit\n\n![](bbbbb2)"),
+            ("bbbbb2.md", "# Problem\n\n![](ccccc3)"),
+            ("ccccc3.md", "# Part"),
+        ];
+        let part = |files: &[(&str, &str)]| render(files, Some("ccccc3"), "# Part");
+        assert_eq!(part(&files), "<h4>Part</h4>\n");
+        assert_eq!(render(&files, Some("aaaaa1"), "# Book"), "<h1>Book</h1>\n");
+        // In two places: the higher. A mention in code is not a place.
+        files.push(("ddddd4.md", "`![](ccccc3)`\n\n# Sheet\n\n![](ccccc3)"));
+        assert_eq!(part(&files), "<h2>Part</h2>\n");
+        // Circular references end.
+        assert_eq!(render(&[("aaaaa1.md", "# A\n![](bbbbb2)"), ("bbbbb2.md", "# B\n![](aaaaa1)")], Some("bbbbb2"), "# B"), "<h2>B</h2>\n");
     }
 
     #[test]
