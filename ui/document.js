@@ -339,12 +339,149 @@ function mathFromSelection() {
   runCommand({ ...COMMANDS.math, text, start, content: text.replace(/^(\$\$?)([^$]+)\1$/, "$2").trim() || null });
 }
 
+// ================================================================ @ snippets
+
+// Typing "@" and part of an id or tag lists the snippets that match, to embed one.
+const suggestView = $("suggest");
+const MOST_SUGGESTED = 50;
+
+let suggesting = null;     // { start, end, found, at }: the text to replace, and the list
+let snippets = null;       // the corpus's files, read again for each "@"
+let snippetsFor = null;    // where the "@" is that they were read for
+let dismissedAt = null;    // an "@" whose list was closed with Escape
+
+function queryAtCaret() {
+  if (entry?.kind !== "document" || editor.selectionStart !== editor.selectionEnd) return null;
+  const end = editor.selectionStart;
+  const query = QUERY_AT_CARET.exec(editor.value.slice(Math.max(0, end - 70), end))?.[1];
+  return query == null ? null : { query, start: end - query.length - 1, end };
+}
+
+async function updateSuggestions() {
+  const at = queryAtCaret();
+  if (!at) {
+    snippetsFor = dismissedAt = null;
+    return closeSuggestions();
+  }
+  if (at.start === dismissedAt) return;
+  if (snippetsFor !== at.start) {
+    snippetsFor = at.start;
+    snippets = null;
+    try {
+      const read = await invoke("list_snippets");
+      if (snippetsFor !== at.start) return; // another "@" by now
+      snippets = read;
+    } catch (e) {
+      snippetsFor = null;
+      return setMessage(`Listing snippets: ${e}`, true);
+    }
+    return updateSuggestions(); // more may have been typed meanwhile
+  }
+  if (!snippets) return; // still reading
+  const others = snippets.filter((s) => s.name !== entry.name);
+  const found = suggestions(others, at.query, (entry.parsed?.tags ?? []).map(tagText));
+  if (found.length === 0) return closeSuggestions();
+  suggesting = { ...at, found, at: 0 };
+  drawSuggestions();
+}
+
+function closeSuggestions() {
+  suggesting = null;
+  suggestView.hidden = true;
+}
+
+function drawSuggestions() {
+  const { found, start } = suggesting;
+  const rows = found.slice(0, MOST_SUGGESTED).map(({ entry: file, tags, own }, i) => {
+    const row = document.createElement("div");
+    row.className = "option";
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", String(i === suggesting.at));
+    const names = document.createElement("span");
+    names.className = "tags";
+    tags.forEach((tag, n) => {
+      const el = document.createElement("span");
+      el.textContent = tag;
+      if (n >= own) el.className = "shared";
+      names.append(...(n ? [" · "] : []), el);
+    });
+    const meta = document.createElement("span");
+    meta.className = "meta";
+    meta.textContent = `${file.parsed.id} ${file.name.slice(file.name.lastIndexOf("."))}`;
+    row.append(names, meta);
+    row.title = file.name;
+    row.addEventListener("click", () => embedSuggestion(i));
+    return row;
+  });
+  if (found.length > MOST_SUGGESTED) {
+    const more = document.createElement("div");
+    more.className = "more";
+    more.textContent = `${found.length - MOST_SUGGESTED} more: keep typing`;
+    rows.push(more);
+  }
+  suggestView.replaceChildren(...rows);
+  suggestView.hidden = false;
+  suggestView.scrollTop = 0;
+  // Below the "@", or above it where there is more room.
+  const mark = document.createElement("mark");
+  mark.textContent = "@";
+  backdrop.replaceChildren(editor.value.slice(0, start), mark, editor.value.slice(start + 1) + " ");
+  backdrop.scrollTop = editor.scrollTop;
+  const box = mark.getBoundingClientRect();
+  drawPicked(); // what the backdrop is for
+  const below = window.innerHeight - 26 - box.bottom - 8;
+  const above = box.top - 8;
+  const up = below < 160 && above > below;
+  suggestView.style.maxHeight = `${Math.max(60, Math.min(260, up ? above : below))}px`;
+  suggestView.style.top = up ? "auto" : `${box.bottom + 3}px`;
+  suggestView.style.bottom = up ? `${window.innerHeight - box.top + 3}px` : "auto";
+  suggestView.style.left = `${Math.max(4, Math.min(box.left, window.innerWidth - suggestView.offsetWidth - 4))}px`;
+}
+
+function selectSuggestion(i) {
+  const rows = suggestView.querySelectorAll(".option");
+  rows[suggesting.at].setAttribute("aria-selected", "false");
+  suggesting.at = (i + rows.length) % rows.length;
+  rows[suggesting.at].setAttribute("aria-selected", "true");
+  rows[suggesting.at].scrollIntoView({ block: "nearest" });
+}
+
+function embedSuggestion(i) {
+  const { start, end, found } = suggesting;
+  const { entry: file, alt } = found[i];
+  closeSuggestions();
+  replaceText(start, end, `![${alt}](${file.parsed.id})`);
+}
+
+editor.addEventListener("keydown", (e) => {
+  if (!suggesting || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+  if (e.key === "Enter" || e.key === "Tab") embedSuggestion(suggesting.at);
+  else if (e.key === "ArrowDown") selectSuggestion(suggesting.at + 1);
+  else if (e.key === "ArrowUp") selectSuggestion(suggesting.at - 1);
+  else if (e.key === "Escape") {
+    dismissedAt = suggesting.start;
+    closeSuggestions();
+  } else return;
+  e.preventDefault();
+  e.stopPropagation();
+});
+// The caret left the "@…", by a click or the arrow keys.
+document.addEventListener("selectionchange", () => {
+  if (suggesting && queryAtCaret()?.end !== suggesting.end) closeSuggestions();
+});
+// A click in the list must not take the caret from the editor.
+suggestView.addEventListener("mousedown", (e) => e.preventDefault());
+editor.addEventListener("blur", closeSuggestions);
+editor.addEventListener("scroll", closeSuggestions);
+
 editor.addEventListener("input", (e) => {
   if (picked) drawPicked();
   // Undo and redo can bring a command's text back; that must not run it again.
   const typed = !e.isComposing && !e.inputType?.startsWith("history");
   const command = typed && commandAtCaret();
   if (command) runCommand(command);
+  if (typed) updateSuggestions();
+  else closeSuggestions();
   updateState();
   requestRender();
   clearTimeout(idleTimer);

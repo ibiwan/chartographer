@@ -311,6 +311,12 @@ fn list_files(app: AppHandle, current: State<'_, Current>) -> Result<Listing, St
     listing(&app, &current.get()?)
 }
 
+/// The corpus's snippets by name alone, for picking one to embed.
+#[tauri::command]
+fn list_snippets(current: State<'_, Current>) -> Result<Vec<Entry>, String> {
+    current.get()?.list().map_err(|e| e.to_string())
+}
+
 /// The result of committing a file. A failed commit never undoes the write:
 /// the file is saved, just not committed.
 #[derive(Serialize)]
@@ -987,6 +993,7 @@ fn main() {
             pick_corpus,
             switch_corpus,
             list_files,
+            list_snippets,
             create_file,
             open_document,
             restore_documents,
