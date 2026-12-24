@@ -2,7 +2,9 @@
 //! the equations written in them: `$f$`, `$$f$$`.
 //!
 //! Each embedded snippet is rendered on its own and its finished HTML placed
-//! as a block, so nothing in it can change the formatting around it. A
+//! as a block, so nothing in it can change the formatting around it. Its title
+//! holds options for how it is shown there: `![alt](id "boxed")`, separated by
+//! commas. A
 //! reference that cannot be shown (no such id, two files with one id, a
 //! circular reference, a render error) becomes a visible placeholder saying
 //! why, and the rest of the document still renders.
@@ -95,7 +97,7 @@ impl<'a> Composer<'a> {
     /// heading it is under.
     fn document(&mut self, text: &str, under: usize) -> String {
         markdown::to_html_with(text, under, &mut |insert| match insert {
-            Insert::Image { target, alt, under } => self.embed(target, alt, under),
+            Insert::Image { target, alt, title, under } => self.embed(target, alt, title, under),
             Insert::Math { text, display } => Some(self.equation(text, display)),
         })
     }
@@ -132,14 +134,15 @@ impl<'a> Composer<'a> {
         }
     }
 
-    /// The snippet for one `![alt](target)`, or `None` if the target is not an id
+    /// The snippet for one `![alt](target "options")`, or `None` if the target is not an id
     /// (an ordinary image).
-    fn embed(&mut self, target: &str, alt: &str, under: usize) -> Option<Embed> {
+    fn embed(&mut self, target: &str, alt: &str, options: &str, under: usize) -> Option<Embed> {
         let id = target.trim();
         if !is_id(id) {
             return None;
         }
-        Some(self.snippet(id, alt, under).unwrap_or_else(|why| placeholder(id, alt, &why)))
+        let embed = self.snippet(id, alt, under).unwrap_or_else(|why| placeholder(id, alt, &why));
+        Some(with_options(embed, options))
     }
 
     /// A formula's picture, and CSS to put its baseline on that of the text
@@ -225,6 +228,25 @@ impl<'a> Composer<'a> {
             inline_style,
         })
     }
+}
+
+/// An embed shown as its options say. Those that are not known are listed after it.
+fn with_options(mut embed: Embed, options: &str) -> Embed {
+    let mut unknown = vec![];
+    for option in options.split(',').map(str::trim).filter(|o| !o.is_empty()) {
+        match option {
+            "boxed" => embed.class.push_str(" boxed"),
+            other => unknown.push(other),
+        }
+    }
+    if !unknown.is_empty() {
+        let note = format!("<span class=\"option-error\">⚠ unknown option: {}</span>", escape(&unknown.join(", ")));
+        embed.body.push_str(&note);
+        if let Some(body) = &mut embed.inline_body {
+            body.push_str(&note);
+        }
+    }
+    embed
 }
 
 /// [`Composer::level_of`] among documents given by id and text, or `None` if
@@ -374,6 +396,19 @@ mod tests {
         assert_eq!(html, saved.replace("old", "new"));
         let html = render_unsaved(&files, &[("aaaaa1", "nope")], None, text);
         assert_eq!(html.matches("unknown variable: nope").count(), 4, "{html}"); // a title and a body each
+    }
+
+    #[test]
+    fn options_in_the_title() {
+        let files = [("aaaaa1.typ", "a"), ("bbbbb2.md", "b")];
+        let html = render(&files, None, "![x](aaaaa1 \"boxed\")\n\nso ![x](aaaaa1 'boxed,') is\n\n![](bbbbb2 \"boxed\")\n");
+        assert!(html.contains("<div class=\"embed formula boxed\" data-id=\"aaaaa1\" title=\"x\">"), "{html}");
+        assert!(html.contains("<span class=\"embed formula boxed inline\""), "{html}");
+        assert!(html.contains("<div class=\"embed document boxed\""), "{html}");
+        assert!(!html.contains("option-error"), "{html}");
+        let html = render(&files, None, "![](bbbbb2 \"boxd, boxed , <i>\")\n");
+        assert!(html.contains("<div class=\"embed document boxed\""), "{html}");
+        assert!(html.contains("⚠ unknown option: boxd, &lt;i&gt;</span></div>"), "{html}");
     }
 
     #[test]

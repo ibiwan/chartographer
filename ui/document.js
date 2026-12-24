@@ -213,8 +213,8 @@ function keepLastGood(inset) {
 
 // ================================================================ references
 
-// An embed's reference in the source: ![alt](id).
-const REFERENCE = /!\[([^\]\n]*)\]\(\s*([0-9a-z]{6})\s*\)/g;
+// An embed's reference in the source: ![alt](id), or ![alt](id "options").
+const REFERENCE = /!\[([^\]\n]*)\]\(\s*([0-9a-z]{6})(\s+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?\s*\)/g;
 
 // The picked reference: its id and which occurrence of that id it is (the
 // nth reference in the source is the nth embed of that id in the preview),
@@ -222,7 +222,11 @@ const REFERENCE = /!\[([^\]\n]*)\]\(\s*([0-9a-z]{6})\s*\)/g;
 let picked = null;
 
 function referencesIn(text) {
-  return [...text.matchAll(REFERENCE)].map((m) => ({ alt: m[1], id: m[2], start: m.index, end: m.index + m[0].length }));
+  return [...text.matchAll(REFERENCE)].map((m) => {
+    const end = m.index + m[0].length;
+    const options = m[3] ? m.index + m[0].lastIndexOf(m[3]) : end; // where they start
+    return { alt: m[1], id: m[2], start: m.index, options, end };
+  });
 }
 
 // Alt text changed between two versions of the source: references paired by
@@ -281,7 +285,7 @@ page.editor.view.contentDOM.addEventListener("click", (e) => {
   if (page.editor.ownEvent(e) && page.entry?.kind === "document") pick(referenceAtCaret(page) ?? null);
 });
 // A double-click on a reference's alt text, `![alt]`, selects all of it to
-// type over; on the rest, `(id)`, opens the snippet.
+// type over; on its id opens the snippet; on its options selects a word, as usual.
 function openReference(file) {
   const { editor } = file;
   const ref = referenceAtCaret(file);
@@ -289,6 +293,7 @@ function openReference(file) {
   const alt = ref.start + "![".length;
   const altEnd = alt + ref.alt.length;
   if (editor.selection.from <= altEnd) return editor.select(alt, altEnd);
+  if (editor.selection.from > ref.options) return;
   // Undo the word selection a double-click makes, so typing cannot replace it.
   editor.select(editor.selection.to);
   openSnippet(ref.id);

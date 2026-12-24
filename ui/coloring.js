@@ -40,7 +40,7 @@ function markdownLanguage() {
     { tag: t.strong, class: "src-strong" },
     { tag: t.emphasis, class: "src-emphasis" },
     { tag: t.strikethrough, class: "src-strikethrough" },
-    { tag: t.monospace, class: "src-string" },
+    { tag: [t.monospace, t.string], class: "src-string" },
     { tag: embed, class: "src-embed" },
     { tag: t.link, class: "src-link" },
     { tag: [t.url, t.processingInstruction, t.contentSeparator], class: "src-quiet" },

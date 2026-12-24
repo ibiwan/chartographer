@@ -51,8 +51,9 @@ fn without_prices(src: &str) -> Cow<'_, str> {
 
 /// Something in a document that the caller may render.
 pub enum Insert<'a> {
-    /// `under` is the level of the heading it is under, 0 if none.
-    Image { target: &'a str, alt: &'a str, under: usize },
+    /// `![alt](target "title")`. `under` is the level of the heading it is under,
+    /// 0 if none.
+    Image { target: &'a str, alt: &'a str, title: &'a str, under: usize },
     /// An equation, without its dollars. `display` if it had two on each side.
     Math { text: &'a str, display: bool },
 }
@@ -131,7 +132,7 @@ pub fn to_html_with(src: &str, under: usize, embed: &mut dyn FnMut(Insert) -> Op
                         break;
                     }
                 }
-                match embed(Insert::Image { target: &dest_url, alt: &alt, under: heading }) {
+                match embed(Insert::Image { target: &dest_url, alt: &alt, title: &title, under: heading }) {
                     Some(embed) => run.push(Piece::Embed(embed)),
                     None => {
                         let start = Event::Start(Tag::Image { link_type, dest_url, title, id });
