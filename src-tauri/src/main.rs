@@ -531,6 +531,26 @@ async fn open_snippet(
     }
 }
 
+/// Open a link to the web, or to an email address, in the user's own app for it.
+#[tauri::command]
+fn open_link(app: AppHandle, url: String) -> Result<(), String> {
+    if !["https://", "http://", "mailto:"].iter().any(|s| url.to_lowercase().starts_with(s)) {
+        return Err("a link must be to a snippet's id, or a full web or email address".into());
+    }
+    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
+/// Keeps every window on the app's own pages, however a link in it is followed:
+/// leaving would discard what is being edited.
+fn stay_here<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("stay-here")
+        .on_navigation(|_, url| {
+            let ours = url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost");
+            ours && ["", "/", "/index.html", "/document.html"].contains(&url.path())
+        })
+        .build()
+}
+
 /// The documents open now.
 #[tauri::command]
 fn open_documents(docs: State<'_, Documents>) -> Vec<OpenDocument> {
@@ -931,6 +951,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(stay_here())
         .manage(Current(Mutex::new(initial)))
         .manage(StartupError(startup_error))
         .manage(Documents::default())
@@ -998,6 +1019,7 @@ fn main() {
             open_document,
             restore_documents,
             open_snippet,
+            open_link,
             open_documents,
             close_documents,
             read_document,

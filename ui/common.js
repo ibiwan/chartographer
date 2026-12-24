@@ -99,6 +99,17 @@ function confirmAction(text, title, okLabel) {
   return window.__TAURI__.dialog.ask(text, { title, kind: "warning", okLabel, cancelLabel: "Cancel" });
 }
 
+// A link in a page, [text](id), opens that snippet in its own window; one to the
+// web opens in the browser. Never in this window: that would lose its page.
+document.addEventListener("click", (e) => {
+  const link = e.target.closest?.("a[href]");
+  if (!link) return;
+  e.preventDefault();
+  const to = link.getAttribute("href");
+  const opened = /^[0-9a-z]{6}$/.test(to) ? invoke("open_snippet", { id: to }) : invoke("open_link", { url: to });
+  opened.catch((err) => setMessage(`Opening ${to}: ${err}`, true));
+});
+
 // A divider that drags to resize the pane before it; double-click resets it.
 // The pane's size is a share of the window, so it keeps its proportion when the
 // window is resized, held in the CSS variable `--<name>` on `container` and
