@@ -46,8 +46,9 @@ pub struct Job {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum RenderResult {
-    Formula { seq: u64, light: String, dark: String },
-    Document { seq: u64, html: String },
+    /// `warnings`, here and below: what is wrong, though it could be drawn.
+    Formula { seq: u64, light: String, dark: String, warnings: Vec<String> },
+    Document { seq: u64, html: String, warnings: Vec<String> },
     Graphic { seq: u64, light: String, dark: String },
     Err { seq: u64, errors: Vec<ErrorInfo> },
 }
@@ -145,7 +146,10 @@ fn render(renderer: &Renderer, job: Job) -> RenderResult {
             return RenderResult::Err { seq: job.seq, errors };
         };
         return match Composer::new(renderer, corpus, &job.prelude, job.id, job.owner, job.unsaved) {
-            Ok(mut composer) => RenderResult::Document { seq: job.seq, html: composer.render(&job.text) },
+            Ok(mut composer) => {
+                let html = composer.render(&job.text);
+                RenderResult::Document { seq: job.seq, html, warnings: composer.into_warnings() }
+            }
             Err(e) => {
                 let message = format!("could not list the corpus for embeds: {e}");
                 RenderResult::Err { seq: job.seq, errors: vec![ErrorInfo { message, start: None, end: None }] }
@@ -160,7 +164,7 @@ fn render(renderer: &Renderer, job: Job) -> RenderResult {
         }
     };
     match renderer.render_math(job.owner, prelude, &job.text, MathStyle::Display) {
-        Ok(r) => RenderResult::Formula { seq: job.seq, light: r.light, dark: r.dark },
+        Ok(r) => RenderResult::Formula { seq: job.seq, light: r.light, dark: r.dark, warnings: r.warnings },
         Err(diags) => RenderResult::Err {
             seq: job.seq,
             errors: diags

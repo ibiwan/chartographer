@@ -7,6 +7,7 @@
 //! circular reference, a render error) becomes a visible placeholder saying
 //! why, and the rest of the document still renders.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use chartographer_corpus::{Corpus, Kind, is_id};
@@ -28,6 +29,8 @@ pub struct Composer<'a> {
     unsaved: HashMap<String, String>,
     /// The equations found so far.
     equations: HashSet<String>,
+    /// What is wrong with formulas that could be drawn, each once.
+    warnings: RefCell<Vec<String>>,
 }
 
 impl<'a> Composer<'a> {
@@ -46,7 +49,12 @@ impl<'a> Composer<'a> {
                 by_id.entry(parsed.id).or_default().push((entry.name, entry.kind));
             }
         }
-        Ok(Self { renderer, corpus, prelude, by_id, stack: top.into_iter().collect(), owner, unsaved, equations: HashSet::new() })
+        Ok(Self { renderer, corpus, prelude, by_id, stack: top.into_iter().collect(), owner, unsaved, equations: HashSet::new(), warnings: RefCell::default() })
+    }
+
+    /// What is wrong with formulas that were rendered, starting with the snippet's id.
+    pub fn into_warnings(self) -> Vec<String> {
+        self.warnings.into_inner()
     }
 
     /// A snippet's text.
@@ -138,9 +146,20 @@ impl<'a> Composer<'a> {
     /// around it.
     fn formula(&self, owner: Owner, text: &str, alt: &str, style: MathStyle) -> Result<(String, String), String> {
         let prelude = self.prelude.as_ref().map_err(|e| format!("math prelude: {e}"))?;
+        let id = match &owner {
+            Owner::File(id) | Owner::Unsaved(_, id) => Some(id.clone()),
+            _ => None,
+        };
         let r = self.renderer.render_math(owner, prelude, text, style).map_err(|diags| {
             diags.first().map_or("could not render".into(), |d| d.message.clone())
         })?;
+        for warning in r.warnings {
+            let warning = id.as_ref().map_or(warning.clone(), |id| format!("{id}: {warning}"));
+            let mut all = self.warnings.borrow_mut();
+            if !all.contains(&warning) {
+                all.push(warning);
+            }
+        }
         let width = match style {
             MathStyle::Display => None,
             MathStyle::Inline => svg_width(&r.light).map(to_ems),
@@ -294,6 +313,30 @@ fn svg_url(svg: &str) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn warnings_name_the_snippet() {
+        let dir = std::env::temp_dir().join(format!("chartographer-warnings-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let loops = "#import \"graph.typ\": *\n#graph(x: (0, 9), plot(pieces((2, 0), swing((4, 0), 270))))";
+        for (name, text) in [(chartographer_corpus::MARKER, ""), ("aaaaa1.typ", loops), ("bbbbb2.md", "![](aaaaa1)")] {
+            fs::write(dir.join(name), text).unwrap();
+        }
+        let (renderer, corpus) = (Renderer::new(), Corpus::open(&dir).unwrap());
+        let prelude = Ok(String::new());
+        let render = |unsaved| {
+            let owner = Owner::Window("doc-1".into());
+            let mut composer = Composer::new(&renderer, &corpus, &prelude, None, owner, unsaved).unwrap();
+            composer.render("![](bbbbb2) and ![](aaaaa1)\n\n![](aaaaa1)");
+            composer.into_warnings()
+        };
+        // Once, though it is there three times; and again when it comes from the cache.
+        for _ in 0..2 {
+            assert_eq!(render(HashMap::new()), ["aaaaa1: graph: not a function for 4 < x < 6"]);
+        }
+        assert!(render(HashMap::from([("aaaaa1".into(), "x".into())])).is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn render(files: &[(&str, &str)], top: Option<&str>, text: &str) -> String {
         render_unsaved(files, &[], top, text)

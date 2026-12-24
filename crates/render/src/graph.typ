@@ -22,7 +22,8 @@
     let (a, b) = (p.at(calc.max(i - 1, 0)), p.at(calc.min(i + 1, n - 1)))
     (b.at(1) - a.at(1)) / (b.at(0) - a.at(0))
   })
-  x => {
+  let curve-through-points(x) = {
+    if x == "range" { return (p.first().at(0), p.last().at(0)) }
     if x <= p.first().at(0) { return p.first().at(1) + (x - p.first().at(0)) * slopes.first() }
     if x >= p.last().at(0) { return p.last().at(1) + (x - p.last().at(0)) * slopes.last() }
     let i = 0
@@ -33,38 +34,80 @@
     let (t2, t3) = (t * t, t * t * t)
     (2 * t3 - 3 * t2 + 1) * y0 + (3 * t2 - 2 * t3) * y1 + h * ((t3 - 2 * t2 + t) * slopes.at(i) + (t3 - t2) * slopes.at(i + 1))
   }
+  curve-through-points
 }
 
 /// A function in pieces, read from left to right like a pen: points are joined by
-/// straight lines, and parabola(..) or until(..) go on from where the last piece
-/// ended. Two points with one x make a jump; there, f has the first one's height.
-/// Undefined before the first piece and after the last.
+/// straight lines, and parabola(..), swing(..) or until(..) go on from where the
+/// last piece ended. Two points with one x make a jump; there, f has the first
+/// one's height. Undefined outside the pieces.
+///
+/// The pen may also turn back. Where that gives an x several heights, this is no
+/// function: f has the first one that the pen reached, and #graph draws the whole
+/// curve, with those parts in red, and a warning.
 #let pieces(..items) = {
   let shown(p) = "(" + p.map(v => str(calc.round(v, digits: 4))).join(", ") + ")"
+  // Each part goes one way: from x = a to x = b, at the heights f.
   let parts = ()
+  let jumped = false // the next part does not touch the last
   let pen = none
+  let dots = ()
+  let warnings = ()
   for item in items.pos() {
     // A parabola's own left end is like a point before it.
     let steps = if type(item) != array and item.kind == "parabola" and item.left != none { (item.left, item) } else { (item,) }
     for it in steps {
-      let end = if type(it) == array { it } else if it.kind == "parabola" { it.right } else { (it.x, none) }
       if pen == none {
         assert(type(it) == array, message: "pieces: starts with a point, or a parabola with both ends")
         pen = it
         continue
       }
-      assert(end.at(0) >= pen.at(0), message: "pieces: must go from left to right, but " + shown(pen) + " is followed by x = " + str(end.at(0)))
       let start = pen
       if type(it) == array {
         pen = it
-        if it.at(0) == start.at(0) { continue }
+        if it.at(0) == start.at(0) {
+          if it.at(1) != start.at(1) { jumped = true }
+          continue
+        }
         let slope = (it.at(1) - start.at(1)) / (it.at(0) - start.at(0))
-        parts.push((start.at(0), it.at(0), x => start.at(1) + slope * (x - start.at(0))))
+        parts.push((a: start.at(0), b: it.at(0), f: x => start.at(1) + slope * (x - start.at(0)), jumped: jumped))
+        jumped = false
         continue
       }
-      assert(end.at(0) > start.at(0), message: "pieces: a curve must end to the right of " + shown(start))
+      if it.kind == "swing" {
+        let (cx, cy) = it.center
+        let (dx, dy) = (start.at(0) - cx, start.at(1) - cy)
+        let r = calc.sqrt(dx * dx + dy * dy)
+        if r < 1e-9 {
+          dots.push(start)
+          warnings.push("a swing is centered where it starts, " + shown(start) + ", so it is left out")
+          continue
+        }
+        // In degrees, counterclockwise from the right.
+        let from = calc.atan2(dx, dy).deg()
+        let to = from - it.degrees
+        // Rounded, so that a half circle ends exactly where it should.
+        let x-at(angle) = calc.round(cx + r * calc.cos(angle * 1deg), digits: 12)
+        // It turns back at its left and right edges.
+        let (low, high) = (calc.min(from, to), calc.max(from, to))
+        let turns = range(calc.ceil((low + 1e-7) / 180), calc.floor((high - 1e-7) / 180) + 1).map(i => i * 180)
+        if to < from { turns = turns.rev() }
+        for (u, v) in (from, ..turns, to).windows(2) {
+          let up = if calc.sin((u + v) / 2 * 1deg) > 0 { 1 } else { -1 }
+          let f = x => cy + up * calc.sqrt(calc.max(0, r * r - calc.pow(x - cx, 2)))
+          let (a, b) = (if u == from { start.at(0) } else { x-at(u) }, x-at(v))
+          if a == b { continue }
+          parts.push((a: a, b: b, f: f, jumped: jumped))
+          jumped = false
+        }
+        pen = (x-at(to), calc.round(cy + r * calc.sin(to * 1deg), digits: 12))
+        continue
+      }
+      let end = if it.kind == "parabola" { it.right } else { (it.x, none) }
+      assert(end.at(0) != start.at(0), message: "pieces: a curve must end to the left or right of " + shown(start))
       if it.kind == "until" {
-        parts.push((start.at(0), it.x, it.f))
+        parts.push((a: start.at(0), b: it.x, f: it.f, jumped: jumped))
+        jumped = false
         pen = (it.x, (it.f)(it.x))
         continue
       }
@@ -80,26 +123,82 @@
         calc.abs(meets - near.at(1)) <= 1e-6 * (1 + calc.abs(far.at(1) - k)),
         message: "parabola: none fits. With vertex " + shown(it.vertex) + " and through " + shown(far) + ", it passes " + shown((near.at(0), meets)) + ", not " + shown(near),
       )
-      parts.push((start.at(0), end.at(0), f))
+      parts.push((a: start.at(0), b: end.at(0), f: f, jumped: jumped))
+      jumped = false
       pen = end
     }
   }
   assert(parts.len() > 0, message: "pieces: needs at least two points")
-  let (low, high) = (parts.first().at(0), parts.last().at(1))
+  let parts = parts.map(p => p + (low: calc.min(p.a, p.b), high: calc.max(p.a, p.b)))
+  let (low, high) = (calc.min(..parts.map(p => p.low)), calc.max(..parts.map(p => p.high)))
   let slack = (high - low) * 1e-6
-  x => {
+  let curve-in-pieces(x) = {
+    if x == "range" { return (low, high) }
     if x < low - slack or x > high + slack { return none }
-    let part = parts.find(p => x <= p.at(1))
-    if part == none { part = parts.last() }
-    (part.at(2))(calc.clamp(x, low, high))
+    let x = calc.clamp(x, low, high)
+    (parts.find(p => p.low <= x and x <= p.high).f)(x)
   }
+
+  // The vertical-line test: where parts are above each other.
+  let overlaps = ()
+  for (i, p) in parts.enumerate() {
+    for q in parts.slice(i + 1) {
+      let (from, to) = (calc.max(p.low, q.low), calc.min(p.high, q.high))
+      if to - from > slack { overlaps.push((from, to)) }
+    }
+  }
+  let doubled = ()
+  for (from, to) in overlaps.sorted() {
+    if doubled.len() > 0 and from <= doubled.last().at(1) + slack {
+      doubled.last().at(1) = calc.max(doubled.last().at(1), to)
+    } else { doubled.push((from, to)) }
+  }
+  if doubled.len() > 0 {
+    let number(v) = {
+      let v = calc.round(v, digits: 4)
+      str(if v == int(v) { int(v) } else { v })
+    }
+    warnings.push("not a function for " + doubled.map(((from, to)) => number(from) + " < x < " + number(to)).join(" or "))
+  }
+  if warnings.len() == 0 { return curve-in-pieces }
+
+  // The curve in the pen's order, as runs of points of one color.
+  let runs = ()
+  for p in parts {
+    let cuts = doubled.flatten().filter(x => p.low + slack < x and x < p.high - slack).dedup().sorted()
+    if p.b < p.a { cuts = cuts.rev() }
+    for (i, (a, b)) in (p.a, ..cuts, p.b).windows(2).enumerate() {
+      let red = doubled.any(((from, to)) => from < (a + b) / 2 and (a + b) / 2 < to)
+      // Closer together at the ends, where a circle is steep.
+      let points = range(61).map(n => {
+        let x = a + (b - a) * (1 - calc.cos(n * 3deg)) / 2
+        (x, (p.f)(x))
+      }).filter(p => p.at(1) != none)
+      if runs.len() > 0 and runs.last().red == red and not (i == 0 and p.jumped) {
+        runs.last().points += points
+      } else { runs.push((red: red, points: points)) }
+    }
+  }
+  let path = (runs: runs, dots: dots, warnings: warnings)
+  let not-a-function(x) = if x == "path" { path } else { curve-in-pieces(x) }
+  not-a-function
 }
+/// Where a curve made here begins and ends, or none for any other function. The
+/// curves made here are known by their names, and answer to "range" and "path".
+#let range-of(f) = if type(f) == function and repr(f) in ("curve-through-points", "curve-in-pieces", "not-a-function") { f("range") }
+/// What #graph draws for a curve that pieces found is not a function, or none.
+#let path-of(f) = if type(f) == function and repr(f) == "not-a-function" { f("path") }
 /// For pieces: a parabola by its vertex, wherever that is, and its left and right
 /// ends. With one end, the right, it starts where the last piece ended.
 #let parabola(vertex, ..ends) = {
   let ends = ends.pos()
   assert(ends.len() in (1, 2), message: "parabola: needs its vertex, then its left and right ends (or just the right)")
   (kind: "parabola", vertex: vertex, left: if ends.len() == 2 { ends.first() }, right: ends.last())
+}
+/// For pieces: part of a circle around `center`, from where the last piece ended,
+/// clockwise through that many degrees, or counterclockwise if negative.
+#let swing(center, degrees) = {
+  (kind: "swing", center: center, degrees: if type(degrees) == angle { degrees.deg() } else { degrees })
 }
 /// For pieces: any function, from where the last piece ended to x.
 #let until(x, f) = (kind: "until", x: x, f: f)
@@ -128,16 +227,35 @@
 /// A tick on the y axis.
 #let ytick(y, label: auto) = (kind: "tick", axis: "y", at: y, label: label)
 
-/// Draw a graph. x and y are the ranges shown; y fits the curves if not given.
+/// Draw a graph. x and y are the ranges shown; they fit the
+/// curves if not given, with 0 always in them. A curve that is just a function, such
+/// as x => x * x, has no ends to fit: x is then (0, 4).
 /// numbers: 1 puts a number at every 1 along both axes, and so on, but not at the
 /// ends of the ranges (tick and ytick can add those).
 /// grid: 1 draws faint lines at every 1, and makes the graph's units square
 /// unless it is given a size. names: ($x$, $y$) labels the ends of the axes.
-#let graph(x: (0, 4), y: auto, size: auto, grid: none, numbers: none, names: none, ..items) = context {
+#let graph(x: auto, y: auto, size: auto, grid: none, numbers: none, names: none, ..items) = context {
   let items = items.pos()
   let ink = text.fill
+  let red = rgb("#e5142b") // for what is wrong
   let colors = (rgb("#3a9a2a"), rgb("#4a86e0"), rgb("#d9622b"), rgb("#a855c7"))
-  let (x0, x1) = x
+  let (x0, x1) = if x != auto { x } else {
+    let plots = items.filter(it => it.kind == "plot").map(it => it.f)
+    let ranges = plots.map(range-of).filter(r => r != none)
+    if ranges.len() == 0 { ranges = ((0, 4),) }
+    let (low, high) = (calc.min(0, ..ranges.map(r => r.first())), calc.max(0, ..ranges.map(r => r.last())))
+    // Room past the ends of pieces, where the curve stops; others go on.
+    let stops = plots.filter(f => repr(f) in ("curve-in-pieces", "not-a-function")).map(range-of)
+    let room = (high - low) * 0.08
+    if low < 0 and stops.any(r => r.first() == low) { low -= room }
+    if high > 0 and stops.any(r => r.last() == high) { high += room }
+    // And whatever else is drawn.
+    for it in items {
+      let at = if it.kind == "mark" { (it.x,) } else if it.kind in ("area", "boxes") { (it.a, it.b) } else { () }
+      (low, high) = (calc.min(low, ..at), calc.max(high, ..at))
+    }
+    (low, high)
+  }
   assert(x0 < x1, message: "graph: x must go from low to high")
 
   // A little off 0, where functions such as 1/x have no value.
@@ -146,6 +264,13 @@
     let v = a + (b - a) * i / n
     (v, value(f, v))
   })
+  // Points along a curve.
+  let shape(f) = {
+    let path = path-of(f)
+    if path == none { samples(f, x0, x1) } else {
+      path.runs.map(run => run.points).join().filter(p => x0 <= p.at(0) and p.at(0) <= x1)
+    }
+  }
   let defined(points) = points.filter(p => p.at(1) != none)
   // For what cannot be drawn with a part of f missing.
   let whole(what, points) = {
@@ -157,7 +282,7 @@
   let (y0, y1) = if y != auto { y } else {
     let ys = (0,)
     for it in items {
-      if it.kind == "plot" { ys += defined(samples(it.f, x0, x1)).map(p => p.at(1)) }
+      if it.kind == "plot" { ys += defined(shape(it.f)).map(p => p.at(1)) }
       if it.kind == "mark" { ys.push(it.y) }
     }
     let (low, high) = (calc.min(..ys), calc.max(..ys))
@@ -239,7 +364,12 @@
     }
   }
 
+  let warnings = items.map(it => (it.at("f", default: none), it.at("to", default: none))).flatten()
+    .map(path-of).filter(path => path != none).map(path => path.warnings).flatten().dedup()
+
   let drawing = box(width: w, height: h, {
+    // For the app to find (see lib.rs) and show outside the picture.
+    for warning in warnings { place(top + left, metadata("chartographer-warning: graph: " + warning)) }
     if grid != none {
       let faint = 0.5pt + ink.transparentize(75%)
       for i in range(calc.ceil(x0 / grid), calc.floor(x1 / grid) + 1) { line-through(((i * grid, y0), (i * grid, y1)), stroke: faint) }
@@ -281,7 +411,9 @@
       // each jump.
       let strokes = ()
       let stroke = ()
-      for (a, b) in samples(it.f, x0, x1, n: 400).windows(2) {
+      let path = path-of(it.f)
+      if path != none { strokes = path.runs.map(run => run.points) }
+      for (a, b) in if path == none { samples(it.f, x0, x1, n: 400).windows(2) } else { () } {
         if a.at(1) == none and b.at(1) == none { continue }
         if a.at(1) == none { a = edge(it.f, b, a) }
         let ends = b.at(1) == none
@@ -298,10 +430,13 @@
         }
       }
       if stroke.len() > 1 { strokes.push(stroke) }
-      let style = (paint: it.color, thickness: 1.6pt, cap: "round", join: "round")
+      let paints = if path == none { strokes.map(_ => it.color) } else {
+        path.runs.map(run => if run.red { red } else { it.color })
+      }
+      let style = (thickness: 1.6pt, cap: "round", join: "round")
       // An arrowhead with its tip on the first of these points, facing away from
       // the others: the curve that is left, from inside the head on, and the head.
-      let headed(points) = {
+      let headed(points, paint) = {
         let (tx, ty) = P(points.first())
         let apart(p) = calc.sqrt(calc.pow((P(p).at(0) - tx).pt(), 2) + calc.pow((P(p).at(1) - ty).pt(), 2))
         let long = 2.1 * head.pt()
@@ -312,7 +447,7 @@
         let at(along, across) = (tx + (ux * along - uy * across) * head, ty + (uy * along + ux * across) * head)
         (
           points.filter(p => apart(p) >= 0.8 * long),
-          place(top + left, curve(fill: it.color, curve.move(at(0, 0)), curve.line(at(2.1, 0.8)), curve.line(at(2.1, -0.8)), curve.close())),
+          place(top + left, curve(fill: paint, curve.move(at(0, 0)), curve.line(at(2.1, 0.8)), curve.line(at(2.1, -0.8)), curve.close())),
         )
       }
       let heads = ()
@@ -320,18 +455,23 @@
         // Both from the whole curve, before either end is cut short.
         let (first, last) = (strokes.first(), strokes.last().rev())
         if it.arrows in ("start", "both") {
-          let (rest, drawn) = headed(first)
+          let (rest, drawn) = headed(first, paints.first())
           strokes.first() = strokes.first().filter(p => p in rest)
           heads.push(drawn)
         }
         if it.arrows in ("end", "both") {
-          let (rest, drawn) = headed(last)
+          let (rest, drawn) = headed(last, paints.last())
           strokes.last() = strokes.last().filter(p => p in rest)
           heads.push(drawn)
         }
       }
-      place(top + left, box(width: w, height: h, clip: true, for points in strokes {
-        if points.len() > 1 { line-through(points, stroke: style) }
+      place(top + left, box(width: w, height: h, clip: true, {
+        for (points, paint) in strokes.zip(paints) {
+          if points.len() > 1 { line-through(points, stroke: (paint: paint, ..style)) }
+        }
+        if path != none {
+          for p in path.dots { put(..P(p), circle(radius: 2.6pt, fill: red)) }
+        }
       }))
       heads.join()
     }
@@ -369,7 +509,7 @@
         let label = text(fill: it.color, it.label)
         // Then further, until none of the curve runs through it.
         let m = measure(label)
-        let near = defined(samples(it.f, x0, x1)).map(P)
+        let near = defined(shape(it.f)).map(P)
         let away = calc.abs(dx) * m.width / 2 + calc.abs(dy) * m.height / 2 + 0.3em.to-absolute()
         let (px, py) = P((at, value(it.f, at)))
         for _ in range(24) {

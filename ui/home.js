@@ -1123,6 +1123,7 @@ function showFitted(slot, result) {
   inner.className = "fit-inner";
   box.append(inner);
   slot.append(box);
+  for (const warning of result.warnings ?? []) slot.append(note(warning, true));
 
   const fit = () => {
     const s = Math.min(

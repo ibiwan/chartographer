@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::sync::Mutex;
 
 use typst::diag::{FileError, FileResult, Severity};
-use typst::foundations::{Bytes, Datetime, Duration, IntoValue};
+use typst::foundations::{Bytes, Datetime, Duration, Value};
 use typst::introspection::{MetadataElem, Tag};
 use typst::layout::{Frame, FrameItem};
 use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
@@ -89,6 +89,8 @@ pub struct Rendered {
     /// How far the baseline is above the bottom edge, in points. Only for a
     /// formula in a sentence, and only if it is one line.
     pub baseline: Option<f64>,
+    /// What is wrong with it, though it could be drawn.
+    pub warnings: Vec<String>,
 }
 
 /// A compile error, with its byte range in the caller's math text when the
@@ -147,9 +149,9 @@ impl Renderer {
         if let Some(hit) = self.cache.lock().unwrap().get(&key).filter(|c| c.from == from) {
             return Ok(hit.rendered.clone());
         }
-        let result = self.render_one(prelude, math, style, LIGHT_FILL).and_then(|(light, baseline)| {
-            let (dark, _) = self.render_one(prelude, math, style, DARK_FILL)?;
-            Ok(Rendered { light, dark, baseline })
+        let result = self.render_one(prelude, math, style, LIGHT_FILL).and_then(|(light, baseline, warnings)| {
+            let (dark, ..) = self.render_one(prelude, math, style, DARK_FILL)?;
+            Ok(Rendered { light, dark, baseline, warnings })
         });
         let mut cache = self.cache.lock().unwrap();
         match &result {
@@ -165,14 +167,14 @@ impl Renderer {
         self.cache.lock().unwrap().retain(|(owner, _), _| live(owner));
     }
 
-    /// One SVG, and its [`Rendered::baseline`].
+    /// One SVG, and its [`Rendered::baseline`] and [`Rendered::warnings`].
     fn render_one(
         &self,
         prelude: &str,
         math: &str,
         style: MathStyle,
         fill: &str,
-    ) -> Result<(String, Option<f64>), Vec<Diagnostic>> {
+    ) -> Result<(String, Option<f64>, Vec<String>), Vec<Diagnostic>> {
         // Room for ink that sticks out of its box; in a sentence it adds to the
         // spaces between words, so less at the sides.
         let margin = match style {
@@ -235,13 +237,13 @@ impl Renderer {
         let page = doc.pages().first().ok_or_else(|| {
             vec![Diagnostic { message: "no output page".into(), range: None }]
         })?;
-        let mut marks = vec![];
-        find_marks(&page.frame, 0.0, &mut marks);
+        let (mut marks, mut warnings) = (vec![], vec![]);
+        find_marks(&page.frame, 0.0, &mut marks, &mut warnings);
         let baseline = match marks[..] {
             [first, last] if (first - last).abs() < 0.01 => Some(page.frame.height().to_pt() - first),
             _ => None,
         };
-        Ok((typst_svg::svg(page, &Default::default()), baseline))
+        Ok((typst_svg::svg(page, &Default::default()), baseline, warnings))
     }
 }
 
@@ -255,16 +257,25 @@ const GRIDS: &str = "show std.math.mat: std.math.display; \
 /// The value of the metadata that marks a formula's baseline.
 const BASELINE_MARK: &str = "chartographer-baseline";
 
-/// The heights of the baseline marks in a frame, in points from the page's top.
-fn find_marks(frame: &Frame, top: f64, marks: &mut Vec<f64>) {
+/// How the value of the metadata that holds a warning starts (see graph.typ).
+const WARNING_MARK: &str = "chartographer-warning: ";
+
+/// The heights of the baseline marks in a frame, in points from the page's top,
+/// and the warnings in it, each once.
+fn find_marks(frame: &Frame, top: f64, marks: &mut Vec<f64>, warnings: &mut Vec<String>) {
     for (pos, item) in frame.items() {
         let y = top + pos.y.to_pt();
         match item {
-            FrameItem::Group(group) => find_marks(&group.frame, y, marks),
+            FrameItem::Group(group) => find_marks(&group.frame, y, marks, warnings),
             FrameItem::Tag(Tag::Start(content, _)) => {
-                let value = content.to_packed::<MetadataElem>().map(|m| &m.value);
-                if value == Some(&BASELINE_MARK.into_value()) {
+                let Some(mark) = content.to_packed::<MetadataElem>() else { continue };
+                let Value::Str(value) = &mark.value else { continue };
+                if value.as_str() == BASELINE_MARK {
                     marks.push(y);
+                } else if let Some(warning) = value.as_str().strip_prefix(WARNING_MARK) {
+                    if !warnings.iter().any(|w| w == warning) {
+                        warnings.push(warning.to_owned());
+                    }
                 }
             }
             _ => {}
@@ -440,13 +451,47 @@ mod tests {
         for (body, why) in [
             ("plot(pieces((0, 0), parabola((1, -1), (3, 2))))", "it passes (0, −0.25), not (0, 0)"),
             ("plot(pieces((0, 0), parabola((1, 0), (3, 0))))", "level with the vertex"),
-            ("plot(pieces((2, 0), (1, 0)))", "left to right"),
             ("plot(pieces(parabola((1, 0), (3, 4))))", "starts with a point"),
             ("area(pieces((0, 1), (2, 3)), 0, 3)", "undefined at x = 2.0"),
         ] {
             let e = graph(body).unwrap_err();
             assert!(e[0].message.contains(why), "{body}: {e:?}");
         }
+        // What is not a function is drawn all the same, with a warning.
+        let drawn = |body: &str| {
+            let r = graph(body).unwrap_or_else(|e| panic!("{body}: {e:?}"));
+            (r.warnings, r.light.contains("#e5142b"))
+        };
+        for (f, warning) in [
+            ("(0, 2), (2, 0), swing((4, 0), 180), (8, 2)", None),
+            ("(0, 2), (2, 0), swing((4, 0), -180deg), (8, 2)", None),
+            ("(1, 1), swing((2, 0), 90), (4, 0)", None),
+            ("(2, 0), (1, 0)", None),
+            ("(0, 0), (1, 0), (1, 2), (3, 2)", None),
+            ("(2, 0), swing((4, 0), 270), (8, 0)", Some("graph: not a function for 4 < x < 6")),
+            ("(2, 0), swing((4, 0), 720)", Some("graph: not a function for 2 < x < 6")),
+            ("(0, 0), (2, 1), (1, 2), (3, 3), (6, 3), (5, 4)", Some("graph: not a function for 1 < x < 2 or 5 < x < 6")),
+            ("(0, 0), (1, 1), swing((1, 1), 90), (2, 1)", Some("graph: a swing is centered where it starts, (1, 1), so it is left out")),
+        ] {
+            let all = format!("x: (0, 9), plot(pieces({f}), label: $f$, at: 2, arrows: \"both\"), area(pieces({f}), 2, 2)");
+            let warnings: Vec<String> = warning.into_iter().map(str::to_owned).collect();
+            assert_eq!(drawn(&all), (warnings, warning.is_some()), "{f}");
+        }
+        // x fits what is drawn, if not given.
+        let same = |a: &str, b: &str| assert_eq!(graph(a).unwrap().light, graph(b).unwrap().light, "{a}");
+        for (body, x) in [
+            ("plot(pieces((0, -2), (3, 1), swing((4, 1), 180)))", "(0, 5.4)"),
+            ("plot(pieces((-2, 1), (3, 1), swing((3, 2), -180), (0, 3)))", "(-2.48, 4.48)"),
+            ("plot(through((1, 1), (6, 2)))", "(0, 6)"),
+            ("plot(x => x), mark(1, 1)", "(0, 4)"),
+            ("plot(x => x), area(x => x, 1, 5)", "(0, 5)"),
+        ] {
+            same(body, &format!("x: {x}, {body}"));
+        }
+        // A swing ends where it should, and what is not a function still has heights.
+        let checks = "#import \"graph.typ\": *\n#let half = pieces((2, 0), swing((4, 0), 180))\n#assert.eq(half(6), 0)\n#assert.eq(half(4), 2)\n#assert.eq(half(7), none)\n\
+                      #let loop = pieces((2, 0), swing((4, 0), 360))\n#assert.eq(loop(4), 2)";
+        render(checks, MathStyle::Display).unwrap();
         // Mistakes are shown where they are in the snippet, not in graph.typ.
         let wrong = "#import \"graph.typ\": *\n#let f = through((1, 1), (0, 0))\n#graph(plot(f))";
         let e = &render(wrong, MathStyle::Display).unwrap_err()[0];

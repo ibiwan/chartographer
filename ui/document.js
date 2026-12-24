@@ -187,6 +187,8 @@ on("render", (result) => {
   }
   preview.classList.remove("stale");
   clearMessage("render");
+  // Drawn, but something is wrong with it.
+  setProblem("drawn", (result.warnings ?? []).join("\n"));
 });
 
 // While what is typed in an inset has an error, the page goes on showing its last
