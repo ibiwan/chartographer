@@ -124,13 +124,16 @@ button:disabled { opacity: 0.45; cursor: default; }
 .file-list li.selected { background: var(--select); }
 /* The selected file's other places in the tree. */
 .file-list li.also-selected { background: color-mix(in srgb, var(--select) 50%, transparent); }
-.file-list .twist { flex: none; width: 14px; margin-right: -4px; text-align: center; color: var(--muted); }
+.file-list .twist { flex: none; width: 12px; height: 12px; color: var(--muted); }
+/* Points right when closed, down when open. */
+.file-list .twist svg { display: block; width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linejoin: round; }
+.file-list .twist.down svg { transform: rotate(90deg); }
 .file-list .twist.on:hover { color: var(--fg); }
+.file-list li.open .id { color: var(--accent); }
 .file-list li.broken { color: var(--error); }
 .file-list li.broken .label { overflow: hidden; text-overflow: ellipsis; }
 .file-list li.group { color: var(--muted); margin-top: 6px; border-top: 1px solid var(--line); font-size: 11px; }
 .file-list:focus-visible li.selected { outline: 1px solid var(--accent); outline-offset: -1px; }
-.file-list li.open .id { color: var(--accent); }
 .file-list .id { font: 12px ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
 .file-list .unparsed { font-style: italic; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
 .file-list .id { flex: none; }
@@ -143,22 +146,22 @@ button:disabled { opacity: 0.45; cursor: default; }
   mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
 }
 .file-list .unparsed { flex: 1; min-width: 0; }
-.file-list .ext { flex: none; margin-left: auto; color: var(--muted); font-size: 11px; }
+.file-list .tags .pill { color: var(--fg); font-size: 13px; }
+/* Id and extension, in columns at the right edge. */
+.file-list .meta { flex: none; display: flex; align-items: baseline; gap: 6px; margin-left: auto; color: var(--muted); font-size: 10px; }
+.file-list .meta .id { font-size: 10px; }
+.file-list .meta > * { opacity: 0.7; }
+.file-list li.open .meta .id { opacity: 1; }
+.file-list .ext { width: 20px; }
 .file-list li.other { opacity: 0.55; }
 .file-list .empty { color: var(--muted); padding: 10px; cursor: default; }
 .file-list .empty:hover { background: none; }
 
-/* Unsaved (•) / uncommitted (◦) marker; the slot is always there so names
+/* Unsaved (a full dot) or uncommitted (a ring); the slot is always there so names
    never shift when it appears. */
-.mark {
-  flex: none;
-  width: 8px;
-  margin-right: -2px;
-  text-align: center;
-  color: var(--accent);
-  visibility: hidden;
-}
-.marked > .mark { visibility: visible; }
+.mark { flex: none; box-sizing: border-box; width: 9px; height: 9px; border-radius: 50%; }
+.mark.unsaved { background: var(--accent); }
+.mark.uncommitted { border: 2px solid var(--accent); }
 
 /* ------------------------------------------------------------ pills */
 
@@ -257,9 +260,6 @@ button:disabled { opacity: 0.45; cursor: default; }
 }
 /* In a document window the text fills the pane: the divider sets its width. */
 .preview .document { max-width: none; }
-.document :first-child { margin-top: 0; }
-.document code, .document pre {
-  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 /* Level 5 is as big as the text, 6 a little smaller. Browsers make both smaller
    still, and an h1 in an article no bigger than an h2. */
 .document h1 { font-size: 1.9em; margin: 0.7em 0; }
@@ -268,6 +268,9 @@ button:disabled { opacity: 0.45; cursor: default; }
 .document h4 { font-size: 1.1em; margin: 1.2em 0; }
 .document h5 { font-size: 1em; margin: 1.3em 0; }
 .document h6 { font-size: 0.833em; margin: 1.5em 0; }
+.document :first-child { margin-top: 0; }
+.document code, .document pre {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   font-size: 0.88em;
 }
 .document pre { padding: 8px 10px; background: var(--hover); border-radius: 5px; overflow-x: auto; }
@@ -327,7 +330,7 @@ button:disabled { opacity: 0.45; cursor: default; }
 
 .file-list.callers { margin: 0; padding: 0; }
 .file-list .count { color: var(--muted); font-size: 11px; margin-left: auto; padding-right: 6px; }
-.file-list .count + .ext { margin-left: 0; }
+.file-list .count + .meta { margin-left: 0; }
 
 .inspector {
   overflow-y: auto;

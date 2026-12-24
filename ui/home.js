@@ -38,12 +38,12 @@ function clearProblems() {
 
 const documentFor = (name) => documents.find((d) => d.name === name);
 
-// • unsaved: edits exist only in memory (in the file's window).
-// ◦ uncommitted: the file on disk is not in the corpus repo's last commit
+// Unsaved (a full dot): edits exist only in memory (in the file's window).
+// Uncommitted (a ring): the file on disk is not in the corpus repo's last commit
 //   (per git status, so edits made outside the app count too).
 const MARKS = {
-  unsaved: ["•", "Unsaved changes"],
-  uncommitted: ["◦", "Saved, but not committed"],
+  unsaved: "Unsaved changes",
+  uncommitted: "Saved, but not committed",
 };
 
 function markFor(name) {
@@ -54,11 +54,9 @@ function markFor(name) {
 
 function applyMark(el, name) {
   const state = markFor(name);
-  const [glyph, title] = MARKS[state] ?? ["•", ""];
   const mark = el.querySelector(".mark");
-  mark.textContent = glyph;
-  mark.title = title;
-  el.classList.toggle("marked", state !== "");
+  mark.className = `mark ${state}`.trim();
+  mark.title = MARKS[state] ?? "";
 }
 
 function newMark() {
@@ -90,8 +88,8 @@ function updateInspectorState() {
   if (!el || !selected) return;
   const mark = markFor(selected);
   el.textContent =
-    mark === "unsaved" ? "• Unsaved changes in its window"
-    : mark === "uncommitted" ? "◦ Saved, but not committed"
+    mark === "unsaved" ? "Unsaved changes in its window"
+    : mark === "uncommitted" ? "Saved, but not committed"
     : problems.has("git") ? "Commit state unknown"
     : "Committed";
 }
@@ -144,6 +142,8 @@ async function saveDocument(doc) {
     clearTimeout(timer);
     saveWaiters.delete(token);
   }
+}
+
 // Cmd/Ctrl+S here saves the whole corpus: edits in every window, then whatever is
 // not committed, such as files changed outside the app.
 async function saveAll() {
@@ -169,8 +169,6 @@ document.addEventListener("keydown", (e) => {
   e.preventDefault();
   if (!e.repeat && !newFormula.disabled) saveAll().catch((err) => setMessage(`Saving: ${err}`, true));
 });
-
-}
 
 // Close every document, asking first if any are open and again if any cannot
 // be saved. Resolves to false if the user cancelled.
@@ -487,25 +485,27 @@ function treeRow(row) {
     twist.className = "twist";
     if (row.expandable) {
       twist.classList.add("on");
-      twist.textContent = row.open ? "▾" : "▸";
+      twist.classList.toggle("down", row.open);
+      twist.innerHTML = '<svg viewBox="0 0 12 12"><path d="M3 1.5 L10 6 L3 10.5 Z"/></svg>';
       li.setAttribute("aria-expanded", String(row.open));
     }
     li.prepend(twist);
   }
-  const ext = li.querySelector(".ext");
+  const meta = li.querySelector(".meta");
   const badge = (text, title) => {
     const span = document.createElement("span");
     span.className = "count";
     span.textContent = text;
     span.title = title;
-    ext.before(span);
+    meta.before(span);
   };
   if (row.loop) badge("↺", "Circular reference: this file is already above, so it stops here");
   if (row.callers > 1) badge(`×${row.callers}`, `Embedded by ${row.callers} documents`);
   return li;
 }
 
-// `hidden` holds tags not to repeat, as text: those the parent row's file has.
+// Its tags, then in small print its id and extension. `hidden` holds tags not to
+// repeat, as text: those the parent row's file has.
 function fileRow(entry, hidden = null) {
   const li = document.createElement("li");
   li.dataset.name = entry.name;
@@ -513,6 +513,8 @@ function fileRow(entry, hidden = null) {
   li.setAttribute("role", "option");
   li.classList.toggle("other", entry.kind === "other");
   li.append(newMark());
+  const meta = document.createElement("span");
+  meta.className = "meta";
 
   if (entry.kind === "settings") {
     // The corpus settings file, pinned above the snippets.
@@ -526,13 +528,16 @@ function fileRow(entry, hidden = null) {
     const id = document.createElement("span");
     id.className = "id";
     id.textContent = entry.parsed.id;
-    // Tags clip at the row's edge; the type label after them stays visible.
+    // Tags clip where the small print starts.
     const tags = document.createElement("span");
     tags.className = "tags";
     for (const tag of sortedTags(entry.parsed.tags)) {
       if (!hidden?.has(tagText(tag))) tags.append(pill(tagText(tag)));
     }
-    li.append(id, tags);
+    // With no tags to show, the id stands in for them.
+    if (tags.childElementCount === 0) tags.append(id);
+    else meta.append(id);
+    li.append(tags);
   } else {
     const n = document.createElement("span");
     n.className = "unparsed";
@@ -543,7 +548,8 @@ function fileRow(entry, hidden = null) {
   const ext = document.createElement("span");
   ext.className = "ext";
   ext.textContent = EXT[entry.kind] ?? "";
-  li.append(ext);
+  meta.append(ext);
+  li.append(meta);
   return li;
 }
 
@@ -835,7 +841,7 @@ async function fillReferencedBy(slot) {
         n.className = "count";
         n.textContent = `×${count}`;
         n.title = `Embeds it ${count} times`;
-        li.querySelector(".ext").before(n);
+        li.querySelector(".meta").before(n);
       }
       list.append(li);
     }
