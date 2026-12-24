@@ -170,16 +170,16 @@ document.addEventListener("keydown", (e) => {
   if (!e.repeat && !newFormula.disabled) saveAll().catch((err) => setMessage(`Saving: ${err}`, true));
 });
 
-// Close every document, asking first if any are open and again if any cannot
-// be saved. Resolves to false if the user cancelled.
+// Close every document, asking first if any has unsaved changes and again if any
+// cannot be saved. They open again with the corpus. Resolves to false if the user cancelled.
 async function closeDocuments(title, action) {
   documents = await invoke("open_documents");
-  const n = documents.length;
-  if (n === 0) return true;
+  if (documents.length === 0) return true;
   const unsaved = documents.filter((d) => d.dirty).length;
-  const text = `${n} document${n === 1 ? " is" : "s are"} open, and will close too. `
-    + (unsaved === 0 ? "Everything is saved." : `${unsaved} with unsaved changes will be saved first.`);
-  if (!(await confirmAction(text, title, action))) return false;
+  if (unsaved > 0) {
+    const text = `${unsaved} open document${unsaved === 1 ? " has" : "s have"} unsaved changes, which will be saved first.`;
+    if (!(await confirmAction(text, title, action))) return false;
+  }
   const open = await invoke("open_documents"); // some may have closed meanwhile
   const saved = await Promise.all(open.map(saveDocument));
   const failed = open.filter((_, i) => !saved[i]).map((d) => d.name);
@@ -284,12 +284,26 @@ function showCorpus(corpus) {
   if (corpus.commitError) noteCommit(corpus.marker, "corpus", corpus.commitError);
 }
 
+// Reopen the documents that were open when this corpus was last closed.
+async function restoreDocuments() {
+  try {
+    const problems = await invoke("restore_documents");
+    if (problems.length > 0) setMessage(`Not reopened: ${problems.join("; ")}`, true);
+  } catch (e) {
+    setMessage(`Reopening documents: ${e}`, true);
+  }
+}
+on("placements-saved", (error) => {
+  setProblem("placements", error && `Open windows will not be remembered: ${error}`);
+});
+
 async function openCorpus() {
   try {
     const picked = await invoke("pick_corpus");
     if (!picked) return;
     if (!(await closeDocuments("Switch corpus?", "Switch"))) return;
     showCorpus(await invoke("switch_corpus", picked));
+    await restoreDocuments();
   } catch (e) {
     setMessage(`Opening a corpus: ${e}`, true);
   }
@@ -1169,5 +1183,6 @@ invoke("current_corpus")
   .then(({ corpus, error }) => {
     showCorpus(corpus);
     setProblem("startup", error);
+    if (corpus) return restoreDocuments();
   })
   .catch((e) => setProblem("startup", `Startup: ${e}`));

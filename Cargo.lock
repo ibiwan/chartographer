@@ -542,6 +542,7 @@ dependencies = [
  "chartographer-corpus",
  "chartographer-render",
  "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

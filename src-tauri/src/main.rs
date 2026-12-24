@@ -2,15 +2,18 @@
 
 mod compose;
 mod documents;
+mod placement;
 mod render_queue;
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chartographer_corpus::git::Change;
 use chartographer_corpus::{Corpus, Entry, Import, Kind, MARKER, Peek, is_id};
 use chartographer_render::{GRAPH_TEMPLATE, Owner, Renderer, markdown};
 use documents::{Claim, Documents, OpenDocument};
+use placement::{Placement, Rect};
 use render_queue::{Job, JobKind, RenderQueue, RenderResult};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem};
@@ -60,6 +63,34 @@ fn follow_rename(app: &AppHandle, corpus: &Corpus, from: &str, to: &str) {
 /// The open corpus, if any.
 #[derive(Default)]
 struct Current(Mutex<Option<Corpus>>);
+
+/// Set while many windows open or close at once, when which are open is not what
+/// the user chose.
+#[derive(Default)]
+struct Rearranging(AtomicBool);
+
+/// Remember which documents are open and where, for the next run. The home window
+/// is told if that fails, or that it no longer does.
+fn save_placements(app: &AppHandle) {
+    if app.state::<Rearranging>().0.load(Ordering::SeqCst) {
+        return;
+    }
+    let Ok(corpus) = app.state::<Current>().get() else { return };
+    let windows: Vec<Placement> = app
+        .state::<Documents>()
+        .list()
+        .into_iter()
+        .filter_map(|d| {
+            let window = app.get_webview_window(&d.label)?;
+            let scale = window.scale_factor().ok()?;
+            let at = window.outer_position().ok()?.to_logical::<f64>(scale);
+            let size = window.inner_size().ok()?.to_logical::<f64>(scale);
+            let file = Corpus::label(&d.name);
+            Some(Placement { file, x: at.x, y: at.y, width: size.width, height: size.height })
+        })
+        .collect();
+    send(app, HOME, "placements-saved", placement::write(corpus.root(), &windows).err());
+}
 
 /// Why the corpus named on the command line could not be opened.
 struct StartupError(Option<String>);
@@ -378,7 +409,64 @@ async fn open_document(
     }
     // Fail here, in the home window, rather than open a window on nothing.
     corpus.read(&name).map_err(|e| e.to_string())?;
-    let (label, n) = match docs.claim(&name) {
+    show_window(&app, &corpus, &docs, &name, None)?;
+    save_placements(&app);
+    Ok(())
+}
+
+/// Open the documents that were open when the corpus was last closed, where they
+/// were. Returns what could not be done.
+#[tauri::command]
+async fn restore_documents(
+    app: AppHandle,
+    current: State<'_, Current>,
+    docs: State<'_, Documents>,
+    rearranging: State<'_, Rearranging>,
+) -> Result<Vec<String>, String> {
+    let corpus = current.get()?;
+    let windows = placement::read(corpus.root())?;
+    if windows.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut entries = vec![corpus.marker_entry()];
+    entries.extend(corpus.list().map_err(|e| e.to_string())?);
+    let mut problems = vec![];
+    rearranging.0.store(true, Ordering::SeqCst);
+    for window in &windows {
+        let opened = match entries.iter().find(|e| Corpus::label(&e.name) == window.file) {
+            Some(entry) => show_window(&app, &corpus, &docs, &entry.name, Some(window)),
+            None => Err("it is no longer in the corpus".into()),
+        };
+        if let Err(e) = opened {
+            problems.push(format!("{}: {e}", window.file));
+        }
+    }
+    rearranging.0.store(false, Ordering::SeqCst);
+    save_placements(&app);
+    Ok(problems)
+}
+
+/// The screens connected now, in logical pixels.
+fn screens(app: &AppHandle) -> Vec<Rect> {
+    let monitors = app.available_monitors().unwrap_or_default();
+    let rect = |m: &tauri::Monitor| {
+        let at = m.position().to_logical::<f64>(m.scale_factor());
+        let size = m.size().to_logical::<f64>(m.scale_factor());
+        (at.x, at.y, size.width, size.height)
+    };
+    monitors.iter().map(rect).collect()
+}
+
+/// Open a window on a file, or bring its window forward. It goes where `placed`
+/// says, if that is still on a screen.
+fn show_window(
+    app: &AppHandle,
+    corpus: &Corpus,
+    docs: &Documents,
+    name: &str,
+    placed: Option<&Placement>,
+) -> Result<(), String> {
+    let (label, n) = match docs.claim(name) {
         Claim::Existing(label) => {
             if let Some(window) = app.get_webview_window(&label) {
                 window.unminimize().and_then(|()| window.set_focus()).map_err(|e| e.to_string())?;
@@ -387,12 +475,14 @@ async fn open_document(
         }
         Claim::New(label, n) => (label, n),
     };
-    let mut window = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("document.html".into()))
-        .title(corpus.entry(&name).title())
-        .inner_size(820.0, 520.0)
+    let mut window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("document.html".into()))
+        .title(corpus.entry(name).title())
+        .inner_size(placed.map_or(820.0, |p| p.width), placed.map_or(520.0, |p| p.height))
         .min_inner_size(320.0, 240.0);
+    if let Some(p) = placed.filter(|p| p.reachable(&screens(app))) {
+        window = window.position(p.x, p.y);
     // Cascade from the home window so new windows do not cover each other.
-    if let Some(home) = app.get_webview_window(HOME) {
+    } else if let Some(home) = app.get_webview_window(HOME) {
         if let (Ok(at), Ok(scale)) = (home.outer_position(), home.scale_factor()) {
             let at = at.to_logical::<f64>(scale);
             let step = 40.0 + 28.0 * f64::from(n % 10);
@@ -408,7 +498,7 @@ async fn open_document(
         docs.remove(&label);
         return Err(e.to_string());
     }
-    announce_documents(&app);
+    announce_documents(app);
     Ok(())
 }
 
@@ -442,17 +532,25 @@ fn open_documents(docs: State<'_, Documents>) -> Vec<OpenDocument> {
 }
 
 /// Close every document window without asking. The home window has them save,
-/// and asks the user, first.
+/// and asks the user, first. They open again with the corpus.
 #[tauri::command]
-fn close_documents(app: AppHandle, docs: State<'_, Documents>) -> Result<(), String> {
-    for d in docs.list() {
+fn close_documents(
+    app: AppHandle,
+    docs: State<'_, Documents>,
+    rearranging: State<'_, Rearranging>,
+) -> Result<(), String> {
+    save_placements(&app);
+    rearranging.0.store(true, Ordering::SeqCst);
+    let closed = docs.list().into_iter().try_for_each(|d| {
         if let Some(window) = app.get_webview_window(&d.label) {
             window.destroy().map_err(|e| format!("could not close {}: {e}", d.name))?;
         }
         docs.remove(&d.label);
-    }
+        Ok(())
+    });
+    rearranging.0.store(false, Ordering::SeqCst);
     announce_documents(&app);
-    Ok(())
+    closed
 }
 
 /// The calling window's file and its contents on disk.
@@ -830,6 +928,7 @@ fn main() {
         .manage(Current(Mutex::new(initial)))
         .manage(StartupError(startup_error))
         .manage(Documents::default())
+        .manage(Rearranging::default())
         // Here, not in `setup`: the first listing needs it.
         .manage(Arc::new(Renderer::new()))
         .menu(menu)
@@ -868,6 +967,7 @@ fn main() {
                 let app = window.app_handle();
                 if app.state::<Documents>().remove(window.label()) {
                     announce_documents(app);
+                    save_placements(app);
                 }
                 let closed = Owner::Window(window.label().to_owned());
                 app.state::<Arc<Renderer>>().retain(|owner| *owner.root() != closed);
@@ -889,6 +989,7 @@ fn main() {
             list_files,
             create_file,
             open_document,
+            restore_documents,
             open_snippet,
             open_documents,
             close_documents,
