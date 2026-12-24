@@ -520,7 +520,7 @@ invoke("read_document")
     entry = file;
     savedText = text;
     editor.setText(text);
-    editor.unlock(PLACEHOLDER[file.kind] ?? "");
+    editor.unlock(PLACEHOLDER[file.kind] ?? "", file.kind);
     view.classList.toggle("plain", PLAIN.has(file.kind));
     updateState();
     requestRender();

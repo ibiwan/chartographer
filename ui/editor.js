@@ -116,8 +116,9 @@ function makeEditor({ parent, onChange, onSelect }) {
         annotations: [fromFile.of(true), CM.Transaction.addToHistory.of(false)],
       });
     },
-    unlock(hint) {
-      view.dispatch({ effects: locked.reconfigure(CM.placeholder(hint)) });
+    // Let the file be edited: `hint` shows while it is empty, `kind` sets its colors.
+    unlock(hint, kind) {
+      view.dispatch({ effects: locked.reconfigure([CM.placeholder(hint), coloring(kind)]) });
     },
     // The selection if there is just one, as { from, to }; null with several carets.
     get selection() {

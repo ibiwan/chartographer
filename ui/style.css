@@ -11,6 +11,17 @@
   --type-bg: #e7def6;
   --type-fg: #5b3a99;
   --error: #b3261e;
+  --string: #2c7446;
+  --number: #97560a;
+  --name: #0c6c80;
+  --column-0: #6b7280;
+  --column-1: #1f6fd0;
+  --column-2: #c2570c;
+  --column-3: #17803d;
+  --column-4: #b52a83;
+  --column-5: #7446c9;
+  --column-6: #0a7f86;
+  --column-7: #c0322f;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   font-size: 13px;
 }
@@ -28,6 +39,17 @@
     --type-bg: #3a2d55;
     --type-fg: #d2bfff;
     --error: #f2b8b5;
+    --string: #97cfa6;
+    --number: #e3b57a;
+    --name: #86cbd8;
+    --column-0: #9aa1ad;
+    --column-1: #6fabf7;
+    --column-2: #f09a5b;
+    --column-3: #6cce8a;
+    --column-4: #ee86c4;
+    --column-5: #b79bf5;
+    --column-6: #5fd0d3;
+    --column-7: #f58a85;
   }
 }
 
@@ -234,6 +256,30 @@ button:disabled { opacity: 0.45; cursor: default; }
   box-decoration-break: clone;
 }
 .document-view.plain .source { border: 0; }
+/* Colors in the source (coloring.js). Nothing here may change the size of text. */
+.src-heading, .src-strong { font-weight: 700; }
+.src-emphasis { font-style: italic; }
+.src-strikethrough { text-decoration: line-through; }
+.src-link { color: var(--accent); text-decoration: underline; }
+.src-embed { color: var(--accent); }
+.src-quiet, .src-comment { color: var(--muted); }
+.src-comment { font-style: italic; }
+.src-string { color: var(--string); }
+.src-number { color: var(--number); }
+.src-name { color: var(--name); }
+.src-keyword { color: var(--type-fg); }
+.src-break { color: var(--muted); font-weight: 700; }
+/* A column: its "&" or "|" in its color, and what is in it on a tint of it. */
+.column-0 { --column: var(--column-0); }
+.column-1 { --column: var(--column-1); }
+.column-2 { --column: var(--column-2); }
+.column-3 { --column: var(--column-3); }
+.column-4 { --column: var(--column-4); }
+.column-5 { --column: var(--column-5); }
+.column-6 { --column: var(--column-6); }
+.column-7 { --column: var(--column-7); }
+.src-col { color: var(--column); font-weight: 700; }
+.src-cell { background: color-mix(in srgb, var(--column) 13%, transparent); }
 /* The search panel, below the text so that it does not move it. */
 .source .cm-panels { background: var(--bg); color: var(--fg); border-top: 1px solid var(--line); z-index: 0; }
 .source .cm-search { padding: 6px 28px 6px 10px; font-size: 12px; }
