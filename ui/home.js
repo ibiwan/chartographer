@@ -1037,9 +1037,9 @@ on("rename-tag", async ({ id, from, to }) => {
   }
 });
 
-// Roles the @@ commands give: placeholders, until the user names the thing.
-// "chart" was the tag of drawings before @@draw.
-const DEFAULT_TAGS = [...Object.values(COMMANDS).map((c) => c.role), "chart"];
+// Tags that new snippets get: placeholders, until the user names the thing.
+// "chart" was once the tag of drawings.
+const DEFAULT_TAGS = [...SNIPPET_TYPES.map((t) => t.name), "chart"];
 
 // Rename a tag on a file. A default tag is a placeholder, so naming it also
 // renames it on the embedded files that inherited it (see inherit.js).

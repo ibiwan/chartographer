@@ -2,8 +2,9 @@
 // document.js shows the list.
 
 // "@" starts a query at the start of a word, not in an address, nor in "@@",
-// which starts a command. The query runs to the caret.
+// which lists the types of snippet to create. The query runs to the caret.
 const QUERY_AT_CARET = /(?:^|[^\w@])@((?:[^\s@][^@\n]{0,60})?)$/;
+const TYPE_AT_CARET = /(?:^|[^@])@@([a-z]*)$/i;
 
 // How well one tag (or id) matches: 0 is best, null not at all.
 function tagRank(tag, query) {

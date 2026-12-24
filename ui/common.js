@@ -85,15 +85,16 @@ function onClose(mayClose) {
     .catch((e) => setProblem("close", `Closing the window will not save first: ${e}`));
 }
 
-// The @@ commands. Typed in a Markdown document, each creates a new file, embeds
-// it where the command was typed, and opens it. The new file gets that
-// document's tags plus its role, which is also the embed's alt text.
-const COMMANDS = {
-  math: { kind: "formula", role: "equation" },
-  section: { kind: "document", role: "section" },
-  graph: { kind: "graph", role: "graph" }, // typed as text
-  draw: { kind: "graphic", role: "drawing" }, // an SVG, in an outside app
-};
+// What the "@@" list in a Markdown document creates, in its order. A new file gets
+// that document's tags plus its type's name, which is also the embed's alt text
+// until the user gives it a better one.
+const SNIPPET_TYPES = [
+  { name: "equation", kind: "formula" },
+  { name: "section", kind: "document" },
+  { name: "graph", kind: "graph" }, // typed as text
+  { name: "drawing", kind: "graphic" }, // an SVG, in an outside app
+  { name: "text", kind: "text" },
+];
 
 function confirmAction(text, title, okLabel) {
   return window.__TAURI__.dialog.ask(text, { title, kind: "warning", okLabel, cancelLabel: "Cancel" });

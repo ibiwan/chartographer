@@ -342,11 +342,18 @@ struct Created {
     tag_error: Option<String>,
 }
 
-/// Create a file with a fresh id and commit it. `kind` is "formula", "document",
-/// "graphic" (a drawing) or "graph" (a formula that draws one).
+/// An id that no file has, for `create_file`: so that a document can embed the file
+/// before it is there.
+#[tauri::command]
+fn unused_id(current: State<'_, Current>) -> Result<String, String> {
+    current.get()?.unused_id().map_err(|e| e.to_string())
+}
+
+/// Create a file with `id`, or a fresh one, and commit it. `kind` is "formula", "document",
+/// "text", "graphic" (a drawing) or "graph" (a formula that draws one).
 #[tauri::command]
 ///
-/// `tags` (from an @@ command) are applied before the commit, so the file is
+/// `tags` (from a document's @@ list) are applied before the commit, so the file is
 /// created already tagged. If they cannot be (a bad tag, a name too long),
 /// the file keeps no tags and `tagError` says why. `text` is what it holds, if
 /// not what a new file of its kind starts with.
@@ -355,11 +362,13 @@ fn create_file(
     kind: String,
     tags: Option<Vec<String>>,
     mut text: Option<String>,
+    id: Option<String>,
     current: State<'_, Current>,
 ) -> Result<Created, String> {
     let kind = match kind.as_str() {
         "formula" => Kind::Formula,
         "document" => Kind::Document,
+        "text" => Kind::Text,
         "graphic" => Kind::Graphic,
         // A formula that draws a graph.
         "graph" => {
@@ -369,7 +378,11 @@ fn create_file(
         other => return Err(format!("cannot create a file of kind {other:?}")),
     };
     let corpus = current.get()?;
-    let mut entry = corpus.create(kind, text.as_deref()).map_err(|e| e.to_string())?;
+    let mut entry = match id {
+        Some(id) => corpus.create_with_id(&id, kind, text.as_deref()),
+        None => corpus.create(kind, text.as_deref()),
+    }
+    .map_err(|e| e.to_string())?;
     let mut tag_error = None;
     if let Some(tags) = tags.filter(|t| !t.is_empty()) {
         match corpus.retag(&entry.name, &tags) {
@@ -378,7 +391,7 @@ fn create_file(
         }
     }
     let outcome = commit(&corpus, &entry.name, Change::Created);
-    // Documents can create files too (@@math): the home window lists it and
+    // Documents can create files too (@@): the home window lists it and
     // retries a failed commit.
     #[derive(Serialize, Clone)]
     #[serde(rename_all = "camelCase")]
@@ -1071,6 +1084,7 @@ fn main() {
             switch_corpus,
             list_files,
             list_snippets,
+            unused_id,
             create_file,
             open_document,
             restore_documents,

@@ -29,6 +29,7 @@ function makeFile(parent, id = null) {
     savedText: "",       // its contents on disk, as far as this window knows
     reportedDirty: false,
     commitFailed: false, // the last save is not committed; retried on each save
+    unnamed: new Map(),  // id -> alt text, for snippets created since the last save
   };
   file.editor = makeEditor({
     parent,
@@ -112,9 +113,10 @@ async function saveFile(file, commit) {
       file.savedText = text;
       // Changed alt text renames the matching tag on the embedded file.
       if (file.entry.kind === "document") {
-        for (const change of altChanges(before, text)) {
+        for (const change of altChanges(before, text, file.unnamed)) {
           emitTo(HOME, "rename-tag", change).catch((e) => setMessage(`Renaming a tag: ${e}`, true));
         }
+        for (const { id: named } of referencesIn(text)) file.unnamed.delete(named);
       }
       setFileProblem(file, "save", null);
       setFileProblem(file, "changed", null);
@@ -159,7 +161,7 @@ async function reloadFile(file) {
 // ================================================================ rendering
 
 function requestRender() {
-  if (page.entry == null || PLAIN.has(page.entry.kind)) return;
+  if (page.entry == null || PLAIN.has(page.entry.kind) || creating > 0) return;
   renderSeq += 1;
   const unsaved = Object.fromEntries([...insets.values()].filter(isDirty).map((f) => [f.id, f.editor.text]));
   invoke("request_render", { seq: renderSeq, kind: page.entry.kind, text: page.editor.text, unsaved })
@@ -230,8 +232,9 @@ function referencesIn(text) {
 }
 
 // Alt text changed between two versions of the source: references paired by
-// id and order (the nth reference to an id before with the nth after).
-function altChanges(before, after) {
+// id and order (the nth reference to an id before with the nth after). Those created
+// in between, in `unnamed`, count from the alt text they were given.
+function altChanges(before, after, unnamed) {
   const byId = (refs) => {
     const map = new Map();
     for (const r of refs) map.set(r.id, [...(map.get(r.id) ?? []), r.alt]);
@@ -241,7 +244,7 @@ function altChanges(before, after) {
   const changes = [];
   for (const [id, alts] of byId(referencesIn(after))) {
     alts.forEach((alt, i) => {
-      const was = old.get(id)?.[i];
+      const was = old.has(id) ? old.get(id)[i] : i === 0 ? unnamed.get(id) : null;
       if (was != null && was !== alt) changes.push({ id, from: was, to: alt });
     });
   }
@@ -306,6 +309,11 @@ function openReference(file) {
 function openInset(host) {
   const ref = referenceAtCaret(host);
   if (!ref) return false;
+  // One just created may not be there yet.
+  if (creating > 0) {
+    queue(() => {}).then(() => openInset(host));
+    return true;
+  }
   showInset(host, ref).catch((e) => setMessage(`Opening ${ref.id}: ${e}`, true));
   return true;
 }
@@ -332,6 +340,7 @@ async function showInset(host, ref) {
     if (host === page) pick(ref);
     await focusInset(id);
     requestRender();
+    if (isDirty(host)) save(); // a name just given to it becomes its tag
   } finally {
     opening.delete(id);
   }
@@ -468,9 +477,7 @@ preview.addEventListener("dblclick", (e) => {
   }
 });
 
-// ================================================================ @@ commands
-
-const COMMAND_AT_CARET = new RegExp(`@@(${Object.keys(COMMANDS).join("|")})$`);
+// ================================================================ new snippets
 
 // Where the caret is; null with text selected or several carets.
 function caret({ editor }) {
@@ -478,47 +485,66 @@ function caret({ editor }) {
   return at && at.from === at.to ? at.from : null;
 }
 
-function commandAtCaret(file) {
-  const end = caret(file);
-  if (file.entry?.kind !== "document" || end == null) return null;
-  const match = COMMAND_AT_CARET.exec(file.editor.text.slice(Math.max(0, end - 12), end));
-  return match && { ...COMMANDS[match[1]], text: match[0], start: end - match[0].length };
-}
-
 const tagText = (tag) => (tag.value == null ? tag.key : `${tag.key}=${tag.value}`);
 
-// Create a file and put its embed in place of `text`, at `start`. The file is
-// opened, unless `content` says what it holds already.
-async function runCommand({ entry, editor }, { kind, role, text, start, content = null }) {
-  const tags = [...(entry.parsed?.tags ?? []).map(tagText), role];
-  let made;
+let creating = 0; // snippets being created, already embedded
+
+// An id for the next snippet, kept ready so that its embed can appear at once.
+let nextId = null;
+function reserveId() {
+  nextId ??= invoke("unused_id");
+  nextId.catch(() => (nextId = null)); // said when it is used
+  return nextId;
+}
+
+// Create a snippet and put its embed in place of `text`, at `start`. `then` says
+// what follows: "open" it, "name" it (its alt text is selected, to type over), or
+// nothing. `content` is what it holds, if not what a new one starts with.
+// The embed is put there first, so that typing can go on while the file is made.
+async function createSnippet(file, { type: { name, kind }, text, start, content = null, then }) {
+  const { entry, editor } = file;
+  const failed = (e) => setMessage(`Could not create the ${name}: ${e}`, true);
+  let id;
   try {
-    made = await invoke("create_file", { kind, tags, text: content });
+    id = await reserveId();
   } catch (e) {
-    return setMessage(`${content == null ? text : "Math snippet"}: could not create the file: ${e}`, true);
+    return failed(e);
   }
-  const { entry: file, commitError, tagError } = made;
-  const id = file.parsed?.id ?? file.name;
-  const embed = `![${role}](${id})`;
-  // Typing may have gone on meanwhile: replace the text if it is still where
-  // it was, otherwise insert at the caret.
-  if (editor.text.slice(start, start + text.length) === text) editor.replace(start, start + text.length, embed);
-  else {
-    const at = editor.view.state.selection.main.to;
-    editor.replace(at, at, embed);
-  }
-  if (tagError) setMessage(`Created ${file.name} without tags: ${tagError}`, true);
-  if (commitError) setMessage(`Created ${file.name} but did not commit it: ${commitError}`, true);
-  if (content != null) return;
+  nextId = null;
+  reserveId();
+  file.unnamed.set(id, name);
+  creating += 1;
+  editor.replace(start, start + text.length, `![${name}](${id})`);
+  if (then === "name") editor.select(start + "![".length, start + "![".length + name.length);
+  // Among the saves, so that none has an embed of a file that is not there.
+  const made = await queue(async () => {
+    try {
+      const tags = [...(entry.parsed?.tags ?? []).map(tagText), name];
+      return await invoke("create_file", { kind, tags, text: content, id });
+    } catch (e) {
+      const embed = referencesIn(editor.text).find((r) => r.id === id);
+      if (embed) editor.replace(embed.start, embed.end, text);
+      closeSuggestions();
+      return failed(e);
+    }
+  });
+  creating -= 1;
+  requestRender();
+  if (!made) return;
+  const { entry: created, commitError, tagError } = made;
+  if (tagError) setMessage(`Created ${created.name} without tags: ${tagError}`, true);
+  if (commitError) setMessage(`Created ${created.name} but did not commit it: ${commitError}`, true);
+  if (then !== "open") return;
   try {
-    await invoke("open_document", { name: file.name });
+    await invoke("open_document", { name: created.name });
   } catch (e) {
-    setMessage(`Created ${file.name} but could not open it: ${e}`, true);
+    setMessage(`Created ${created.name} but could not open it: ${e}`, true);
   }
 }
 
 // Move the selected text to a new math snippet, embedded in its place. Spaces
-// at its ends stay in the document; an $equation$ loses its dollars. With nothing selected, the same as @@math.
+// at its ends stay in the document; an $equation$ loses its dollars. With nothing
+// selected, an empty one is made and opened.
 function mathFromSelection() {
   const file = active();
   const { entry, editor } = file;
@@ -530,16 +556,20 @@ function mathFromSelection() {
   const selected = editor.text.slice(at.from, at.to);
   const text = selected.trim();
   const start = at.from + (text ? selected.indexOf(text) : 0);
-  runCommand(file, { ...COMMANDS.math, text, start, content: text.replace(/^(\$\$?)([^$]+)\1$/, "$2").trim() || null });
+  const content = text.replace(/^(\$\$?)([^$]+)\1$/, "$2").trim() || null;
+  const type = SNIPPET_TYPES.find((t) => t.kind === "formula");
+  createSnippet(file, { type, text, start, content, then: content ? null : "open" });
 }
 
-// ================================================================ @ snippets
+// ================================================================ @ lists
 
 // Typing "@" and part of an id or tag lists the snippets that match, to embed one.
+// Typing "@@" lists the types of snippet, to create one.
 const suggestView = $("suggest");
 const MOST_SUGGESTED = 50;
 
-let suggesting = null;     // { file, start, end, found, at }: the text to replace, and the list
+let suggesting = null;     // { file, start, end, at, choose }: the text to replace; the option
+                           // highlighted, -1 if none; and what choosing one does
 let snippets = null;       // the corpus's files, read again for each "@"
 let snippetsFor = null;    // where the "@" is, as { file, start }, that they were read for
 let dismissed = null;      // an "@", as { file, start }, whose list was closed with Escape
@@ -548,7 +578,9 @@ function queryAtCaret(file) {
   const end = caret(file);
   if (file.entry?.kind !== "document" || end == null) return null;
   const query = QUERY_AT_CARET.exec(file.editor.text.slice(Math.max(0, end - 70), end))?.[1];
-  return query == null ? null : { file, query, start: end - query.length - 1, end };
+  if (query != null) return { file, query, start: end - query.length - 1, end };
+  const type = TYPE_AT_CARET.exec(file.editor.text.slice(Math.max(0, end - 20), end))?.[1];
+  return type == null ? null : { file, type: type.toLowerCase(), start: end - type.length - 2, end };
 }
 
 async function updateSuggestions(file) {
@@ -559,6 +591,7 @@ async function updateSuggestions(file) {
   }
   const same = (other) => other?.file === file && other.start === at.start;
   if (same(dismissed)) return;
+  if (at.type != null) return suggestTypes(at);
   if (!same(snippetsFor)) {
     const reading = { file, start: at.start };
     snippetsFor = reading;
@@ -577,8 +610,31 @@ async function updateSuggestions(file) {
   const others = snippets.filter((s) => s.name !== file.entry.name);
   const found = suggestions(others, at.query, (file.entry.parsed?.tags ?? []).map(tagText));
   if (found.length === 0) return closeSuggestions();
-  suggesting = { ...at, found, at: 0 };
-  drawSuggestions();
+  const embed = (i) => {
+    const { entry: snippet, alt } = found[i];
+    file.editor.replace(at.start, at.end, `![${alt}](${snippet.parsed.id})`);
+  };
+  const more = found.length > MOST_SUGGESTED ? `${found.length - MOST_SUGGESTED} more: keep typing` : "";
+  suggesting = { ...at, at: 0, choose: embed };
+  drawSuggestions(found.slice(0, MOST_SUGGESTED).map(snippetOption), more);
+}
+
+// The types whose names start with what is typed. Nothing is highlighted before
+// a letter is, so that a stray key creates nothing.
+function suggestTypes({ file, type: typed, start, end }) {
+  const found = SNIPPET_TYPES.filter((t) => t.name.startsWith(typed));
+  if (found.length === 0) return closeSuggestions();
+  reserveId();
+  const create = (i, key) => {
+    const text = file.editor.text.slice(start, end);
+    createSnippet(file, { type: found[i], text, start, then: key === "Enter" ? "open" : "name" });
+  };
+  suggesting = { file, start, end, at: typed ? 0 : -1, choose: create, space: true };
+  drawSuggestions(found.map((t) => {
+    const row = document.createElement("div");
+    row.textContent = t.name;
+    return row;
+  }), "↩ new window · ⇥ name it here");
 }
 
 function closeSuggestions() {
@@ -586,36 +642,40 @@ function closeSuggestions() {
   suggestView.hidden = true;
 }
 
-function drawSuggestions() {
-  const { file: { editor }, found, start } = suggesting;
-  const rows = found.slice(0, MOST_SUGGESTED).map(({ entry: file, tags, own }, i) => {
-    const row = document.createElement("div");
+function snippetOption({ entry: file, tags, own }) {
+  const row = document.createElement("div");
+  const names = document.createElement("span");
+  names.className = "tags";
+  tags.forEach((tag, n) => {
+    const el = document.createElement("span");
+    el.textContent = tag;
+    if (n >= own) el.className = "shared";
+    names.append(...(n ? [" · "] : []), el);
+  });
+  const meta = document.createElement("span");
+  meta.className = "meta";
+  meta.textContent = `${file.parsed.id} ${file.name.slice(file.name.lastIndexOf("."))}`;
+  row.append(names, meta);
+  row.title = file.name;
+  return row;
+}
+
+// Show the list, with a note under it if there is one.
+function drawSuggestions(rows, note) {
+  const { file: { editor }, start } = suggesting;
+  rows.forEach((row, i) => {
     row.className = "option";
     row.setAttribute("role", "option");
     row.setAttribute("aria-selected", String(i === suggesting.at));
-    const names = document.createElement("span");
-    names.className = "tags";
-    tags.forEach((tag, n) => {
-      const el = document.createElement("span");
-      el.textContent = tag;
-      if (n >= own) el.className = "shared";
-      names.append(...(n ? [" · "] : []), el);
-    });
-    const meta = document.createElement("span");
-    meta.className = "meta";
-    meta.textContent = `${file.parsed.id} ${file.name.slice(file.name.lastIndexOf("."))}`;
-    row.append(names, meta);
-    row.title = file.name;
-    row.addEventListener("click", () => embedSuggestion(i));
-    return row;
+    row.addEventListener("click", () => chooseSuggestion(i, "click"));
   });
-  if (found.length > MOST_SUGGESTED) {
-    const more = document.createElement("div");
-    more.className = "more";
-    more.textContent = `${found.length - MOST_SUGGESTED} more: keep typing`;
-    rows.push(more);
-  }
   suggestView.replaceChildren(...rows);
+  if (note) {
+    const last = document.createElement("div");
+    last.className = "more";
+    last.textContent = note;
+    suggestView.append(last);
+  }
   suggestView.hidden = false;
   suggestView.scrollTop = 0;
   // Below the "@", or above it where there is more room.
@@ -630,27 +690,29 @@ function drawSuggestions() {
   suggestView.style.left = `${Math.max(4, Math.min(box.left, window.innerWidth - suggestView.offsetWidth - 4))}px`;
 }
 
-function selectSuggestion(i) {
+// Highlight the option `by` from the highlighted one, going around at the ends.
+function moveSuggestion(by) {
   const rows = suggestView.querySelectorAll(".option");
-  rows[suggesting.at].setAttribute("aria-selected", "false");
-  suggesting.at = (i + rows.length) % rows.length;
+  rows[suggesting.at]?.setAttribute("aria-selected", "false");
+  const from = suggesting.at < 0 && by < 0 ? 0 : suggesting.at;
+  suggesting.at = (from + by + rows.length) % rows.length;
   rows[suggesting.at].setAttribute("aria-selected", "true");
   rows[suggesting.at].scrollIntoView({ block: "nearest" });
 }
 
-function embedSuggestion(i) {
-  const { file: { editor }, start, end, found } = suggesting;
-  const { entry: file, alt } = found[i];
+function chooseSuggestion(i, key) {
+  const { choose } = suggesting;
   closeSuggestions();
-  editor.replace(start, end, `![${alt}](${file.parsed.id})`);
+  choose(i, key);
 }
 
 // Before the editor's own keys.
 $("source").addEventListener("keydown", (e) => {
   if (!suggesting || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
-  if (e.key === "Enter" || e.key === "Tab") embedSuggestion(suggesting.at);
-  else if (e.key === "ArrowDown") selectSuggestion(suggesting.at + 1);
-  else if (e.key === "ArrowUp") selectSuggestion(suggesting.at - 1);
+  const chooses = e.key === "Enter" || e.key === "Tab" || (e.key === " " && suggesting.space);
+  if (chooses && suggesting.at >= 0) chooseSuggestion(suggesting.at, e.key);
+  else if (e.key === "ArrowDown") moveSuggestion(1);
+  else if (e.key === "ArrowUp") moveSuggestion(-1);
   else if (e.key === "Escape") {
     dismissed = suggesting;
     closeSuggestions();
@@ -668,11 +730,7 @@ page.editor.view.scrollDOM.addEventListener("scroll", closeSuggestions);
 
 function edited(file, { typed }) {
   if (picked) drawPicked();
-  // Undo and redo can bring a command's text back; that must not run it again.
-  typed &&= !file.editor.view.composing;
-  const command = typed && commandAtCaret(file);
-  if (command) runCommand(file, command);
-  if (typed) updateSuggestions(file);
+  if (typed && !file.editor.view.composing) updateSuggestions(file);
   else closeSuggestions();
   updateState();
   requestRender();
@@ -734,6 +792,7 @@ invoke("read_document")
     view.classList.toggle("plain", PLAIN.has(read.kind));
     updateState();
     requestRender();
+    if (read.kind === "document") reserveId();
     page.editor.view.focus();
   })
   .catch((e) => setFileProblem(page, "read", `Could not open the file: ${e}`));

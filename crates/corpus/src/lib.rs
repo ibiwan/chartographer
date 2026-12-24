@@ -297,20 +297,37 @@ impl Corpus {
     /// Create a new file of `kind` with a fresh id and no tags, holding `text`
     /// or else what a new file of its kind starts with.
     pub fn create(&self, kind: Kind, text: Option<&str>) -> Result<Entry> {
-        let ext = kind.ext().ok_or_else(|| Error::BadName("no extension for kind".into()))?;
-        let taken = self.taken_ids()?;
         loop {
-            let id = fresh_id(&taken);
-            let name = format!("{id}.{ext}");
-            match fs::OpenOptions::new().write(true).create_new(true).open(self.root.join(&name)) {
-                Ok(mut f) => {
-                    f.write_all(text.unwrap_or(kind.template()).as_bytes())?;
-                    return Ok(entry_for(name));
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
+            match self.create_with_id(&self.unused_id()?, kind, text) {
+                Err(Error::Exists(_)) => continue,
+                result => return result,
             }
         }
+    }
+
+    /// As [`Corpus::create`], with an id from [`Corpus::unused_id`].
+    pub fn create_with_id(&self, id: &str, kind: Kind, text: Option<&str>) -> Result<Entry> {
+        let ext = kind.ext().ok_or_else(|| Error::BadName("no extension for kind".into()))?;
+        let name = format!("{id}.{ext}");
+        if !is_id(id) {
+            return Err(Error::BadName(name));
+        }
+        if self.taken_ids()?.iter().any(|taken| taken == id) {
+            return Err(Error::Exists(name));
+        }
+        match fs::OpenOptions::new().write(true).create_new(true).open(self.root.join(&name)) {
+            Ok(mut f) => {
+                f.write_all(text.unwrap_or(kind.template()).as_bytes())?;
+                Ok(entry_for(name))
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(Error::Exists(name)),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// An id that no file has.
+    pub fn unused_id(&self) -> Result<String> {
+        Ok(fresh_id(&self.taken_ids()?))
     }
 
     fn taken_ids(&self) -> Result<Vec<String>> {
@@ -858,6 +875,11 @@ mod tests {
         let p = Corpus::init(dir.path()).unwrap();
         assert!(p.list().unwrap().is_empty());
 
+        let id = p.unused_id().unwrap();
+        assert_eq!(p.create_with_id(&id, Kind::Text, None).unwrap().name, format!("{id}.txt"));
+        assert!(matches!(p.create_with_id(&id, Kind::Formula, None), Err(Error::Exists(_))));
+        assert!(matches!(p.create_with_id("../abc", Kind::Text, None), Err(Error::BadName(_))));
+        p.remove(&format!("{id}.txt")).unwrap();
         let filled = p.create(Kind::Formula, Some("x^2")).unwrap();
         assert_eq!(p.read(&filled.name).unwrap(), "x^2");
         fs::remove_file(dir.path().join(&filled.name)).unwrap();
