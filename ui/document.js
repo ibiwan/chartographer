@@ -48,9 +48,10 @@ function queue(task) {
   return result;
 }
 
-// Save unsaved edits, or retry a failed commit. Resolves to false if edits
+// Save unsaved edits, or retry a failed commit. With `commit`, also commit a file
+// that was changed outside this window and has no edits here. Resolves to false if edits
 // are still unsaved; they stay in the editor.
-function save() {
+function save({ commit = false } = {}) {
   return queue(async () => {
     clearTimeout(idleTimer);
     const text = editor.value;
@@ -68,7 +69,7 @@ function save() {
         setProblem("save", null);
         setProblem("changed", null);
         noteCommit(commitError);
-      } else if (commitFailed) {
+      } else if (commitFailed || (commit && entry != null)) {
         noteCommit((await invoke("commit_document")).commitError);
       }
     } catch (e) {
@@ -378,7 +379,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && picked) pick(null);
   if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {
     e.preventDefault();
-    save();
+    save({ commit: true });
   }
   // By position: with Option held, the M key types "µ".
   if (mod && e.altKey && !e.shiftKey && e.code === "KeyM") {

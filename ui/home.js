@@ -144,6 +144,32 @@ async function saveDocument(doc) {
     clearTimeout(timer);
     saveWaiters.delete(token);
   }
+// Cmd/Ctrl+S here saves the whole corpus: edits in every window, then whatever is
+// not committed, such as files changed outside the app.
+async function saveAll() {
+  await tagOps;
+  const dirty = (await invoke("open_documents")).filter((d) => d.dirty);
+  const saved = await Promise.all(dirty.map(saveDocument));
+  await refreshFiles();
+  const waiting = files.filter((f) => f.uncommitted && f.kind !== "other" && !failedCommits.has(f.name));
+  for (const { name } of waiting) {
+    const { commitError } = await invoke("retry_commit", { name, change: "saved", from: null });
+    noteCommit(name, "saved", commitError);
+  }
+  if (waiting.length > 0) await refreshFiles();
+  const unsaved = dirty.filter((_, i) => !saved[i]).map((d) => d.name);
+  if (unsaved.length > 0) setMessage(`Could not save ${unsaved.join(", ")}`, true);
+  else if (!files.some((f) => f.uncommitted && f.kind !== "other")) setMessage("Everything is saved and committed");
+}
+
+document.addEventListener("keydown", (e) => {
+  const mac = /Mac/.test(navigator.platform || navigator.userAgent);
+  const mod = mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+  if (!mod || e.altKey || e.shiftKey || e.key.toLowerCase() !== "s") return;
+  e.preventDefault();
+  if (!e.repeat && !newFormula.disabled) saveAll().catch((err) => setMessage(`Saving: ${err}`, true));
+});
+
 }
 
 // Close every document, asking first if any are open and again if any cannot
@@ -152,8 +178,10 @@ async function closeDocuments(title, action) {
   documents = await invoke("open_documents");
   const n = documents.length;
   if (n === 0) return true;
-  const these = n === 1 ? "the open document" : `the ${n} open documents`;
-  if (!(await confirmAction(`This also saves and closes ${these}.`, title, action))) return false;
+  const unsaved = documents.filter((d) => d.dirty).length;
+  const text = `${n} document${n === 1 ? " is" : "s are"} open, and will close too. `
+    + (unsaved === 0 ? "Everything is saved." : `${unsaved} with unsaved changes will be saved first.`);
+  if (!(await confirmAction(text, title, action))) return false;
   const open = await invoke("open_documents"); // some may have closed meanwhile
   const saved = await Promise.all(open.map(saveDocument));
   const failed = open.filter((_, i) => !saved[i]).map((d) => d.name);
