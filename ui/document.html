@@ -9,11 +9,7 @@
 </head>
 <body>
   <main id="document-view" class="document-view">
-    <div class="source">
-      <!-- A copy of the text behind the editor, where the picked reference's box is drawn. -->
-      <div id="backdrop" class="editor backdrop" aria-hidden="true"></div>
-      <textarea id="editor" class="editor" aria-label="Source" spellcheck="false"
-        autocomplete="off" autocapitalize="off" autocorrect="off" disabled></textarea>
+    <div id="source" class="source">
       <div id="splitter" class="splitter" role="separator" aria-label="Resize the source"
         title="Drag to resize; double-click for half the window"></div>
     </div>
@@ -35,7 +31,9 @@
     </footer>
   </main>
 
+  <script src="vendor/codemirror.js"></script>
   <script src="common.js"></script>
+  <script src="editor.js"></script>
   <script src="suggest.js"></script>
   <script src="document.js"></script>
 </body>

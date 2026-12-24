@@ -1,3 +1,4 @@
 /target
 /src-tauri/gen
 .DS_Store
+/editor/node_modules

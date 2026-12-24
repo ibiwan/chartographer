@@ -1,0 +1,15 @@
+{
+  "name": "chartographer-editor",
+  "private": true,
+  "description": "Bundles CodeMirror into ui/vendor/codemirror.js. Only needed to change or update it: npm ci && npm run build",
+  "scripts": {
+    "build": "esbuild codemirror.js --bundle --minify --format=iife --global-name=CodeMirror --target=safari16,chrome110 --legal-comments=none --banner:js='/* CodeMirror 6 (MIT), codemirror.net. Built by editor/package.json; do not edit. */' --outfile=../ui/vendor/codemirror.js && cp node_modules/@codemirror/view/LICENSE ../ui/vendor/codemirror.LICENSE"
+  },
+  "devDependencies": {
+    "@codemirror/commands": "6.11.2",
+    "@codemirror/search": "6.7.3",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.5",
+    "esbuild": "0.28.2"
+  }
+}

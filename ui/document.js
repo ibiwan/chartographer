@@ -7,11 +7,10 @@
 // file this window shows, so nothing here depends on the file's name.
 
 const view = $("document-view");
-const editor = $("editor");
 const preview = $("preview");
 const formula = $("formula");
 const markdown = $("markdown");
-const backdrop = $("backdrop");
+const editor = makeEditor({ parent: $("source"), onChange: edited, onSelect: caretMoved });
 
 const IDLE_SAVE_MS = 30_000;
 const PLACEHOLDER = {
@@ -30,7 +29,7 @@ let working = Promise.resolve(); // saves and reloads, one at a time
 let renderSeq = 0;        // last render requested
 let shownSeq = 0;         // last render shown
 
-const isDirty = () => entry != null && editor.value !== savedText;
+const isDirty = () => entry != null && editor.text !== savedText;
 
 function updateState() {
   const dirty = isDirty();
@@ -54,7 +53,7 @@ function queue(task) {
 function save({ commit = false } = {}) {
   return queue(async () => {
     clearTimeout(idleTimer);
-    const text = editor.value;
+    const text = editor.text;
     try {
       if (isDirty()) {
         const before = savedText;
@@ -98,10 +97,7 @@ function reload() {
         return;
       }
       savedText = text;
-      const { selectionStart, selectionEnd, scrollTop } = editor;
-      editor.value = text;
-      editor.setSelectionRange(selectionStart, selectionEnd);
-      editor.scrollTop = scrollTop;
+      editor.setText(text);
     } catch (e) {
       setProblem("read", `Could not check the file: ${e}`);
     }
@@ -113,7 +109,7 @@ function reload() {
 function requestRender() {
   if (entry == null || PLAIN.has(entry.kind)) return;
   renderSeq += 1;
-  invoke("request_render", { seq: renderSeq, kind: entry.kind, text: editor.value })
+  invoke("request_render", { seq: renderSeq, kind: entry.kind, text: editor.text })
     .catch((e) => setMessage(`Requesting a render: ${e}`, true, "render"));
 }
 
@@ -150,7 +146,7 @@ const REFERENCE = /!\[([^\]\n]*)\]\(\s*([0-9a-z]{6})\s*\)/g;
 let picked = null;
 
 function references() {
-  return referencesIn(editor.value);
+  return referencesIn(editor.text);
 }
 
 function referencesIn(text) {
@@ -187,17 +183,9 @@ function pick(p) {
 }
 
 function drawPicked() {
-  // The source: a box around the reference, drawn on the backdrop.
+  // The source: a box around the reference.
   const ref = picked && !picked.el && references().filter((r) => r.id === picked.id)[picked.n];
-  if (ref) {
-    const mark = document.createElement("mark");
-    mark.textContent = editor.value.slice(ref.start, ref.end);
-    // A trailing space keeps a final empty line the same height as the editor's.
-    backdrop.replaceChildren(editor.value.slice(0, ref.start), mark, editor.value.slice(ref.end) + " ");
-    backdrop.scrollTop = editor.scrollTop;
-  } else {
-    backdrop.replaceChildren();
-  }
+  editor.box(ref || null);
   // The preview: an outline around the embed.
   for (const el of markdown.querySelectorAll(".embed.picked")) el.classList.remove("picked");
   if (!picked) return;
@@ -206,7 +194,7 @@ function drawPicked() {
 }
 
 function referenceAtCaret() {
-  const at = editor.selectionStart;
+  const at = editor.selection?.from;
   const refs = references();
   const ref = refs.find((r) => r.start <= at && at <= r.end);
   return ref && { ...ref, n: refs.filter((r) => r.id === ref.id).indexOf(ref) };
@@ -216,25 +204,21 @@ function openSnippet(id) {
   invoke("open_snippet", { id }).catch((e) => setMessage(`Opening ${id}: ${e}`, true));
 }
 
-editor.addEventListener("click", () => {
+editor.view.contentDOM.addEventListener("click", () => {
   if (entry?.kind === "document") pick(referenceAtCaret() ?? null);
 });
 // A double-click on a reference's alt text, `![alt]`, selects all of it to
 // type over; on the rest, `(id)`, opens the snippet.
-editor.addEventListener("dblclick", () => {
+editor.view.contentDOM.addEventListener("dblclick", () => {
   const ref = entry?.kind === "document" && referenceAtCaret();
   if (!ref) return;
   const alt = ref.start + "![".length;
   const altEnd = alt + ref.alt.length;
-  if (editor.selectionStart <= altEnd) return editor.setSelectionRange(alt, altEnd);
+  if (editor.selection.from <= altEnd) return editor.select(alt, altEnd);
   // Undo the word selection a double-click makes, so typing cannot replace it.
-  editor.setSelectionRange(editor.selectionEnd, editor.selectionEnd);
+  editor.select(editor.selection.to);
   openSnippet(ref.id);
 });
-editor.addEventListener("scroll", () => {
-  backdrop.scrollTop = editor.scrollTop;
-});
-new ResizeObserver(drawPicked).observe(editor);
 
 // Source beside the rendering, or above it in a narrow window (see style.css).
 const narrow = window.matchMedia("(max-width: 559px)");
@@ -281,21 +265,17 @@ preview.addEventListener("dblclick", (e) => {
 
 const COMMAND_AT_CARET = new RegExp(`@@(${Object.keys(COMMANDS).join("|")})$`);
 
-function commandAtCaret() {
-  if (entry?.kind !== "document" || editor.selectionStart !== editor.selectionEnd) return null;
-  const end = editor.selectionStart;
-  const match = COMMAND_AT_CARET.exec(editor.value.slice(Math.max(0, end - 12), end));
-  return match && { ...COMMANDS[match[1]], text: match[0], start: end - match[0].length };
+// Where the caret is; null with text selected or several carets.
+function caret() {
+  const at = editor.selection;
+  return at && at.from === at.to ? at.from : null;
 }
 
-// Replace a range of the editor's text, keeping the change undoable.
-function replaceText(start, end, text) {
-  editor.focus();
-  editor.setSelectionRange(start, end);
-  if (!document.execCommand("insertText", false, text)) {
-    editor.setRangeText(text, start, end, "end");
-    editor.dispatchEvent(new Event("input"));
-  }
+function commandAtCaret() {
+  const end = caret();
+  if (entry?.kind !== "document" || end == null) return null;
+  const match = COMMAND_AT_CARET.exec(editor.text.slice(Math.max(0, end - 12), end));
+  return match && { ...COMMANDS[match[1]], text: match[0], start: end - match[0].length };
 }
 
 const tagText = (tag) => (tag.value == null ? tag.key : `${tag.key}=${tag.value}`);
@@ -315,8 +295,11 @@ async function runCommand({ kind, role, text, start, content = null }) {
   const embed = `![${role}](${id})`;
   // Typing may have gone on meanwhile: replace the text if it is still where
   // it was, otherwise insert at the caret.
-  if (editor.value.slice(start, start + text.length) === text) replaceText(start, start + text.length, embed);
-  else replaceText(editor.selectionEnd, editor.selectionEnd, embed);
+  if (editor.text.slice(start, start + text.length) === text) editor.replace(start, start + text.length, embed);
+  else {
+    const at = editor.view.state.selection.main.to;
+    editor.replace(at, at, embed);
+  }
   if (tagError) setMessage(`Created ${file.name} without tags: ${tagError}`, true);
   if (commitError) setMessage(`Created ${file.name} but did not commit it: ${commitError}`, true);
   if (content != null) return;
@@ -333,9 +316,11 @@ function mathFromSelection() {
   if (entry?.kind !== "document") {
     return setMessage("Math snippets can only be made in a Markdown document", true);
   }
-  const selected = editor.value.slice(editor.selectionStart, editor.selectionEnd);
+  const at = editor.selection;
+  if (!at) return setMessage("Math snippets are made from one selection at a time", true);
+  const selected = editor.text.slice(at.from, at.to);
   const text = selected.trim();
-  const start = editor.selectionStart + (text ? selected.indexOf(text) : 0);
+  const start = at.from + (text ? selected.indexOf(text) : 0);
   runCommand({ ...COMMANDS.math, text, start, content: text.replace(/^(\$\$?)([^$]+)\1$/, "$2").trim() || null });
 }
 
@@ -351,9 +336,9 @@ let snippetsFor = null;    // where the "@" is that they were read for
 let dismissedAt = null;    // an "@" whose list was closed with Escape
 
 function queryAtCaret() {
-  if (entry?.kind !== "document" || editor.selectionStart !== editor.selectionEnd) return null;
-  const end = editor.selectionStart;
-  const query = QUERY_AT_CARET.exec(editor.value.slice(Math.max(0, end - 70), end))?.[1];
+  const end = caret();
+  if (entry?.kind !== "document" || end == null) return null;
+  const query = QUERY_AT_CARET.exec(editor.text.slice(Math.max(0, end - 70), end))?.[1];
   return query == null ? null : { query, start: end - query.length - 1, end };
 }
 
@@ -423,12 +408,8 @@ function drawSuggestions() {
   suggestView.hidden = false;
   suggestView.scrollTop = 0;
   // Below the "@", or above it where there is more room.
-  const mark = document.createElement("mark");
-  mark.textContent = "@";
-  backdrop.replaceChildren(editor.value.slice(0, start), mark, editor.value.slice(start + 1) + " ");
-  backdrop.scrollTop = editor.scrollTop;
-  const box = mark.getBoundingClientRect();
-  drawPicked(); // what the backdrop is for
+  const box = editor.view.coordsAtPos(start, 1);
+  if (!box) return closeSuggestions(); // scrolled out of view
   const below = window.innerHeight - 26 - box.bottom - 8;
   const above = box.top - 8;
   const up = below < 160 && above > below;
@@ -450,10 +431,11 @@ function embedSuggestion(i) {
   const { start, end, found } = suggesting;
   const { entry: file, alt } = found[i];
   closeSuggestions();
-  replaceText(start, end, `![${alt}](${file.parsed.id})`);
+  editor.replace(start, end, `![${alt}](${file.parsed.id})`);
 }
 
-editor.addEventListener("keydown", (e) => {
+// Before the editor's own keys.
+$("source").addEventListener("keydown", (e) => {
   if (!suggesting || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
   if (e.key === "Enter" || e.key === "Tab") embedSuggestion(suggesting.at);
   else if (e.key === "ArrowDown") selectSuggestion(suggesting.at + 1);
@@ -464,20 +446,20 @@ editor.addEventListener("keydown", (e) => {
   } else return;
   e.preventDefault();
   e.stopPropagation();
-});
+}, { capture: true });
 // The caret left the "@…", by a click or the arrow keys.
-document.addEventListener("selectionchange", () => {
+function caretMoved() {
   if (suggesting && queryAtCaret()?.end !== suggesting.end) closeSuggestions();
-});
+}
 // A click in the list must not take the caret from the editor.
 suggestView.addEventListener("mousedown", (e) => e.preventDefault());
-editor.addEventListener("blur", closeSuggestions);
-editor.addEventListener("scroll", closeSuggestions);
+editor.view.contentDOM.addEventListener("blur", closeSuggestions);
+editor.view.scrollDOM.addEventListener("scroll", closeSuggestions);
 
-editor.addEventListener("input", (e) => {
+function edited({ typed }) {
   if (picked) drawPicked();
   // Undo and redo can bring a command's text back; that must not run it again.
-  const typed = !e.isComposing && !e.inputType?.startsWith("history");
+  typed &&= !editor.view.composing;
   const command = typed && commandAtCaret();
   if (command) runCommand(command);
   if (typed) updateSuggestions();
@@ -486,29 +468,7 @@ editor.addEventListener("input", (e) => {
   requestRender();
   clearTimeout(idleTimer);
   idleTimer = setTimeout(save, IDLE_SAVE_MS);
-});
-
-// Copy with nothing selected takes the caret's whole line, line break included.
-// On a blank line it does nothing, keeping what was copied before.
-function lineToCopy() {
-  if (editor.selectionStart !== editor.selectionEnd) return null;
-  const at = editor.selectionStart;
-  const start = editor.value.lastIndexOf("\n", at - 1) + 1;
-  const end = editor.value.indexOf("\n", at);
-  const line = editor.value.slice(at === 0 ? 0 : start, end < 0 ? undefined : end);
-  return line.trim() ? `${line}\n` : null;
 }
-
-// WebKit turns Copy off when nothing is selected, unless this is canceled.
-editor.addEventListener("beforecopy", (e) => {
-  if (lineToCopy() != null) e.preventDefault();
-});
-editor.addEventListener("copy", (e) => {
-  const line = lineToCopy();
-  if (line == null) return;
-  e.preventDefault();
-  e.clipboardData.setData("text/plain", line);
-});
 
 document.addEventListener("keydown", (e) => {
   const mac = /Mac/.test(navigator.platform || navigator.userAgent);
@@ -559,12 +519,11 @@ invoke("read_document")
   .then(({ text, ...file }) => {
     entry = file;
     savedText = text;
-    editor.value = text;
-    editor.placeholder = PLACEHOLDER[file.kind] ?? "";
-    editor.disabled = false;
+    editor.setText(text);
+    editor.unlock(PLACEHOLDER[file.kind] ?? "");
     view.classList.toggle("plain", PLAIN.has(file.kind));
     updateState();
     requestRender();
-    editor.focus();
+    editor.view.focus();
   })
   .catch((e) => setProblem("read", `Could not open the file: ${e}`));
