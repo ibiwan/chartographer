@@ -5,7 +5,7 @@ mod documents;
 mod placement;
 mod render_queue;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -36,7 +36,7 @@ fn send(app: &AppHandle, window: &str, event: &str, payload: impl Serialize + Cl
 /// `except` is a window that already knows.
 fn snippets_changed(app: &AppHandle, except: Option<&str>) {
     for d in app.state::<Documents>().list() {
-        if Some(d.label.as_str()) != except {
+        if !d.inset && Some(d.label.as_str()) != except {
             send(app, &d.label, "snippets-changed", ());
         }
     }
@@ -47,11 +47,11 @@ fn announce_documents(app: &AppHandle) {
     send(app, HOME, "documents", app.state::<Documents>().list());
 }
 
-/// A file was renamed: its window, if it is open, follows.
+/// A file was renamed: the window it is open in, if any, follows.
 fn follow_rename(app: &AppHandle, corpus: &Corpus, from: &str, to: &str) {
-    let Some(label) = app.state::<Documents>().rename(from, to) else { return };
+    let Some(OpenDocument { label, inset, .. }) = app.state::<Documents>().rename(from, to) else { return };
     let entry = corpus.entry(to);
-    if let Some(window) = app.get_webview_window(&label) {
+    if let Some(window) = app.get_webview_window(&label).filter(|_| !inset) {
         if let Err(e) = window.set_title(entry.title()) {
             eprintln!("could not retitle window {label}: {e}");
         }
@@ -80,6 +80,7 @@ fn save_placements(app: &AppHandle) {
         .state::<Documents>()
         .list()
         .into_iter()
+        .filter(|d| !d.inset)
         .filter_map(|d| {
             let window = app.get_webview_window(&d.label)?;
             let scale = window.scale_factor().ok()?;
@@ -170,8 +171,8 @@ fn listing(app: &AppHandle, corpus: &Corpus) -> Result<Listing, String> {
     let docs = app.state::<Documents>();
     app.state::<Arc<Renderer>>().retain(|owner| match owner.root() {
         Owner::File(label) => labels.contains(label),
-        Owner::Window(window) => docs.name_of(window).is_some(),
-        Owner::Equation(..) => false, // never a root
+        Owner::Window(window) => docs.name_of(window, None).is_some(),
+        Owner::Equation(..) | Owner::Unsaved(..) => false, // never a root
     });
     let (status, git_error) = match corpus.uncommitted() {
         Ok(status) => (Some(status), None),
@@ -476,6 +477,8 @@ fn show_window(
         Claim::Existing(label) => {
             if let Some(window) = app.get_webview_window(&label) {
                 window.unminimize().and_then(|()| window.set_focus()).map_err(|e| e.to_string())?;
+                // If an inset holds the file, that is what to show.
+                send(app, &label, "show-inset", Corpus::parse_id(name));
             }
             return Ok(());
         }
@@ -508,16 +511,9 @@ fn show_window(
     Ok(())
 }
 
-/// Open the file with this id (from an embed), or say why not.
-#[tauri::command]
-async fn open_snippet(
-    app: AppHandle,
-    id: String,
-    current: State<'_, Current>,
-    docs: State<'_, Documents>,
-) -> Result<(), String> {
-    let names: Vec<String> = current
-        .get()?
+/// The one file with this id, or why there is not one.
+fn file_with_id(corpus: &Corpus, id: &str) -> Result<String, String> {
+    let names: Vec<String> = corpus
         .list()
         .map_err(|e| e.to_string())?
         .into_iter()
@@ -526,9 +522,53 @@ async fn open_snippet(
         .collect();
     match names.as_slice() {
         [] => Err(format!("no file has the id {id}")),
-        [name] => open_document(app, name.clone(), current, docs).await,
+        [name] => Ok(name.clone()),
         many => Err(format!("{} files have the id {id}: {}", many.len(), many.join(", "))),
     }
+}
+
+/// Open the file with this id (from an embed), or say why not.
+#[tauri::command]
+async fn open_snippet(
+    app: AppHandle,
+    id: String,
+    current: State<'_, Current>,
+    docs: State<'_, Documents>,
+) -> Result<(), String> {
+    let name = file_with_id(&current.get()?, &id)?;
+    open_document(app, name, current, docs).await
+}
+
+/// Open the file with this id in an inset of the calling window. If it is open
+/// somewhere already, or opens in an outside app, it is shown there instead, and
+/// this returns `None`.
+#[tauri::command]
+async fn hold_snippet(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: String,
+    current: State<'_, Current>,
+    docs: State<'_, Documents>,
+) -> Result<Option<DocumentView>, String> {
+    let corpus = current.get()?;
+    let name = file_with_id(&corpus, &id)?;
+    let entry = corpus.entry(&name);
+    if entry.kind != Kind::Graphic {
+        let text = corpus.read(&name).map_err(|e| e.to_string())?;
+        if docs.hold(window.label(), &name) {
+            announce_documents(&app);
+            return Ok(Some(DocumentView { entry, text }));
+        }
+    }
+    open_document(app, name, current, docs).await?;
+    Ok(None)
+}
+
+/// The calling window closed its inset for this id.
+#[tauri::command]
+fn release_snippet(app: AppHandle, window: WebviewWindow, id: String, docs: State<'_, Documents>) {
+    docs.release(window.label(), &id);
+    announce_documents(&app);
 }
 
 /// Open a link to the web, or to an email address, in the user's own app for it.
@@ -579,7 +619,7 @@ fn close_documents(
     closed
 }
 
-/// The calling window's file and its contents on disk.
+/// A file and its contents on disk.
 #[derive(Serialize)]
 struct DocumentView {
     #[serde(flatten)]
@@ -587,34 +627,41 @@ struct DocumentView {
     text: String,
 }
 
-fn own_name(window: &WebviewWindow, docs: &Documents) -> Result<String, String> {
-    docs.name_of(window.label()).ok_or_else(|| "this window has no document".to_owned())
+/// The file the calling window shows as its page, or in its inset for `id`.
+fn own_name(window: &WebviewWindow, docs: &Documents, id: Option<&str>) -> Result<String, String> {
+    docs.name_of(window.label(), id).ok_or_else(|| match id {
+        None => "this window has no document".to_owned(),
+        Some(id) => format!("{id} is not open in this window"),
+    })
 }
 
+/// Read one of the calling window's files: its page, or its inset for `id`.
 #[tauri::command]
 fn read_document(
     window: WebviewWindow,
+    id: Option<String>,
     current: State<'_, Current>,
     docs: State<'_, Documents>,
 ) -> Result<DocumentView, String> {
-    let name = own_name(&window, &docs)?;
+    let name = own_name(&window, &docs, id.as_deref())?;
     let corpus = current.get()?;
     let text = corpus.read(&name).map_err(|e| e.to_string())?;
     Ok(DocumentView { entry: corpus.entry(&name), text })
 }
 
-/// Save the calling window's file, then stage and commit it. Commands without
+/// Save one of the calling window's files, then stage and commit it. Commands without
 /// `async` run one at a time on the main thread, so saves, renames and commits
 /// never interleave.
 #[tauri::command]
 fn save_document(
     app: AppHandle,
     window: WebviewWindow,
+    id: Option<String>,
     text: String,
     current: State<'_, Current>,
     docs: State<'_, Documents>,
 ) -> Result<CommitOutcome, String> {
-    let name = own_name(&window, &docs)?;
+    let name = own_name(&window, &docs, id.as_deref())?;
     let corpus = current.get()?;
     corpus.write(&name, &text).map_err(|e| e.to_string())?;
     let outcome = commit(&corpus, &name, Change::Saved);
@@ -623,24 +670,26 @@ fn save_document(
     Ok(outcome)
 }
 
-/// Retry the commit of the calling window's last save.
+/// Retry the commit of the last save of one of the calling window's files.
 #[tauri::command]
 fn commit_document(
     app: AppHandle,
     window: WebviewWindow,
+    id: Option<String>,
     current: State<'_, Current>,
     docs: State<'_, Documents>,
 ) -> Result<CommitOutcome, String> {
-    let name = own_name(&window, &docs)?;
+    let name = own_name(&window, &docs, id.as_deref())?;
     let outcome = commit(&current.get()?, &name, Change::Saved);
     send(&app, HOME, "saved", name);
     Ok(outcome)
 }
 
-/// Note whether the calling window has unsaved edits, for the home window.
+/// Note whether one of the calling window's files has unsaved edits, for the home
+/// window.
 #[tauri::command]
-fn set_dirty(app: AppHandle, window: WebviewWindow, dirty: bool, docs: State<'_, Documents>) {
-    docs.set_dirty(window.label(), dirty);
+fn set_dirty(app: AppHandle, window: WebviewWindow, id: Option<String>, dirty: bool, docs: State<'_, Documents>) {
+    docs.set_dirty(window.label(), id.as_deref(), dirty);
     announce_documents(&app);
 }
 
@@ -767,7 +816,7 @@ struct Deleted {
 }
 
 /// Delete a file: commit its current contents (so the deletion can be undone
-/// from the corpus repo's history), close its window, remove it, and commit
+/// from the corpus repo's history), close its window or inset, remove it, and commit
 /// that. A window showing it should have saved first.
 #[tauri::command]
 fn delete_file(
@@ -787,10 +836,15 @@ fn delete_file(
         }
     }
     if let Some(d) = docs.list().into_iter().find(|d| d.name == name) {
-        if let Some(window) = app.get_webview_window(&d.label) {
-            window.destroy().map_err(|e| format!("could not close its window: {e}"))?;
+        if let (true, Some(id)) = (d.inset, Corpus::parse_id(&name)) {
+            docs.release(&d.label, &id);
+            send(&app, &d.label, "inset-deleted", id);
+        } else {
+            if let Some(window) = app.get_webview_window(&d.label) {
+                window.destroy().map_err(|e| format!("could not close its window: {e}"))?;
+            }
+            docs.remove(&d.label);
         }
-        docs.remove(&d.label);
         announce_documents(&app);
     }
     corpus.remove(&name).map_err(|e| e.to_string())?;
@@ -894,27 +948,29 @@ async fn render_preview(
     let prelude = prelude(&current);
     let corpus = current.get().ok();
     tauri::async_runtime::spawn_blocking(move || {
-        render_queue::render_safely(&renderer, Job { seq: 0, kind, text, prelude, corpus, id: Corpus::parse_id(&name), owner: Owner::File(Corpus::label(&name)) })
+        render_queue::render_safely(&renderer, Job { seq: 0, kind, text, unsaved: HashMap::new(), prelude, corpus, id: Corpus::parse_id(&name), owner: Owner::File(Corpus::label(&name)) })
     })
     .await
     .map_err(|e| e.to_string())
 }
 
-/// Queue a render. The result arrives later as a `render` event.
+/// Queue a render of the calling window's page, with the unsaved text of the
+/// snippets it holds, by id. The result arrives later as a `render` event.
 #[tauri::command]
 fn request_render(
     window: WebviewWindow,
     seq: u64,
     kind: JobKind,
     text: String,
+    unsaved: HashMap<String, String>,
     queue: State<'_, RenderQueue>,
     current: State<'_, Current>,
     docs: State<'_, Documents>,
 ) {
     let corpus = current.get().ok();
-    let id = docs.name_of(window.label()).and_then(|name| Corpus::parse_id(&name));
+    let id = docs.name_of(window.label(), None).and_then(|name| Corpus::parse_id(&name));
     let owner = Owner::Window(window.label().to_owned());
-    queue.submit(window.label(), Job { seq, kind, text, prelude: prelude(&current), corpus, id, owner });
+    queue.submit(window.label(), Job { seq, kind, text, unsaved, prelude: prelude(&current), corpus, id, owner });
 }
 
 /// The standard menu, with Quit going through the home window's close so that
@@ -1019,6 +1075,8 @@ fn main() {
             open_document,
             restore_documents,
             open_snippet,
+            hold_snippet,
+            release_snippet,
             open_link,
             open_documents,
             close_documents,

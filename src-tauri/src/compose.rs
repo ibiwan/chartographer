@@ -24,6 +24,8 @@ pub struct Composer<'a> {
     stack: Vec<String>,
     /// Whose render this is, for the cache.
     owner: Owner,
+    /// Unsaved text of snippets, by id, shown instead of what is saved.
+    unsaved: HashMap<String, String>,
     /// The equations found so far.
     equations: HashSet<String>,
 }
@@ -36,6 +38,7 @@ impl<'a> Composer<'a> {
         prelude: &'a Result<String, String>,
         top: Option<String>,
         owner: Owner,
+        unsaved: HashMap<String, String>,
     ) -> Result<Self, String> {
         let mut by_id: HashMap<String, Vec<(String, Kind)>> = HashMap::new();
         for entry in corpus.list().map_err(|e| e.to_string())? {
@@ -43,7 +46,15 @@ impl<'a> Composer<'a> {
                 by_id.entry(parsed.id).or_default().push((entry.name, entry.kind));
             }
         }
-        Ok(Self { renderer, corpus, prelude, by_id, stack: top.into_iter().collect(), owner, equations: HashSet::new() })
+        Ok(Self { renderer, corpus, prelude, by_id, stack: top.into_iter().collect(), owner, unsaved, equations: HashSet::new() })
+    }
+
+    /// A snippet's text.
+    fn read(&self, id: &str, name: &str) -> Result<String, String> {
+        match self.unsaved.get(id) {
+            Some(text) => Ok(text.clone()),
+            None => self.corpus.read(name).map_err(|e| e.to_string()),
+        }
     }
 
     /// Render the top document, with its headings at the levels they have where it
@@ -67,7 +78,7 @@ impl<'a> Composer<'a> {
             .iter()
             .flat_map(|(id, files)| files.iter().map(move |(name, kind)| (id, name, kind)))
             .filter(|(_, _, kind)| matches!(kind, Kind::Document))
-            .filter_map(|(id, name, _)| Some((id.as_str(), self.corpus.read(name).ok()?)))
+            .filter_map(|(id, name, _)| Some((id.as_str(), self.read(id, name).ok()?)))
             .collect();
         highest(id, &texts, &mut vec![]).unwrap_or(0)
     }
@@ -152,12 +163,15 @@ impl<'a> Composer<'a> {
             path.push(id.to_owned());
             return Err(format!("circular reference: {}", path.join(" → ")));
         }
-        let text = self.corpus.read(&name).map_err(|e| e.to_string())?;
+        let text = self.read(id, &name)?;
         let mut inline_body = None;
         let mut inline_style = String::new();
         let body = match kind {
             Kind::Formula => {
-                let owner = || Owner::File(id.to_owned());
+                let owner = || match self.unsaved.contains_key(id) {
+                    true => Owner::Unsaved(Box::new(self.owner.clone()), id.to_owned()),
+                    false => Owner::File(id.to_owned()),
+                };
                 let (picture, css) = self.formula(owner(), &text, alt, MathStyle::Inline)?;
                 inline_body = Some(picture);
                 inline_style = css;
@@ -282,6 +296,10 @@ mod tests {
     use std::fs;
 
     fn render(files: &[(&str, &str)], top: Option<&str>, text: &str) -> String {
+        render_unsaved(files, &[], top, text)
+    }
+
+    fn render_unsaved(files: &[(&str, &str)], unsaved: &[(&str, &str)], top: Option<&str>, text: &str) -> String {
         let dir = tempfile::tempdir().unwrap();
         let corpus = Corpus::init(dir.path()).unwrap();
         for (name, body) in files {
@@ -290,7 +308,8 @@ mod tests {
         let renderer = Renderer::new();
         let prelude = Ok("#let zed = $z$".to_owned());
         let owner = Owner::Window("doc-1".into());
-        Composer::new(&renderer, &corpus, &prelude, top.map(str::to_owned), owner).unwrap().render(text)
+        let unsaved = unsaved.iter().map(|(id, text)| (id.to_string(), text.to_string())).collect();
+        Composer::new(&renderer, &corpus, &prelude, top.map(str::to_owned), owner, unsaved).unwrap().render(text)
     }
 
     #[test]
@@ -301,6 +320,17 @@ mod tests {
         assert!(html.contains("<span class=\"math embed-error inline\" title=\"unknown variable: nope\">⚠ nope: "), "{html}");
         assert!(html.contains("<div class=\"math formula\" title=\"zed^2\"><picture>"), "{html}");
         assert!(html.contains("<p>inner <span class=\"math formula inline\" title=\"b\""), "{html}");
+    }
+
+    #[test]
+    fn unsaved_text_is_shown_instead_of_the_file() {
+        let files = [("aaaaa1.typ", "a"), ("bbbbb2.md", "old ![](aaaaa1)")];
+        let text = "![](bbbbb2)\n\n![eq](aaaaa1)\n";
+        let saved = render(&files, None, text);
+        let html = render_unsaved(&files, &[("bbbbb2", "new ![](aaaaa1)")], None, text);
+        assert_eq!(html, saved.replace("old", "new"));
+        let html = render_unsaved(&files, &[("aaaaa1", "nope")], None, text);
+        assert_eq!(html.matches("unknown variable: nope").count(), 4, "{html}"); // a title and a body each
     }
 
     #[test]

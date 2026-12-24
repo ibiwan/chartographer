@@ -6,7 +6,7 @@
 //! for its window, tagged with the request's sequence number so the window can
 //! ignore results older than the one it already shows.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
@@ -31,6 +31,8 @@ pub struct Job {
     pub seq: u64,
     pub kind: JobKind,
     pub text: String,
+    /// Unsaved text of embedded snippets, by id, shown instead of what is saved.
+    pub unsaved: HashMap<String, String>,
     /// The corpus's math prelude, or why it could not be read.
     pub prelude: Result<String, String>,
     /// Where embedded ids are looked up (documents only).
@@ -142,7 +144,7 @@ fn render(renderer: &Renderer, job: Job) -> RenderResult {
             let errors = vec![ErrorInfo { message: "no corpus is open".into(), start: None, end: None }];
             return RenderResult::Err { seq: job.seq, errors };
         };
-        return match Composer::new(renderer, corpus, &job.prelude, job.id, job.owner) {
+        return match Composer::new(renderer, corpus, &job.prelude, job.id, job.owner, job.unsaved) {
             Ok(mut composer) => RenderResult::Document { seq: job.seq, html: composer.render(&job.text) },
             Err(e) => {
                 let message = format!("could not list the corpus for embeds: {e}");
@@ -189,7 +191,7 @@ mod tests {
                 let text = format!("x^{seq}");
                 let owner = Owner::Window(window.into());
                 let kind = JobKind::Formula;
-                queue.submit(window, Job { seq, kind, text, prelude: Ok(String::new()), corpus: None, id: None, owner });
+                queue.submit(window, Job { seq, kind, text, unsaved: HashMap::new(), prelude: Ok(String::new()), corpus: None, id: None, owner });
             }
         }
         let worker = queue.clone();

@@ -3,8 +3,10 @@
 
 // `parent` is the element it fills. `onChange({ typed })` runs after each edit;
 // `typed` is false for undo and redo. `onSelect()` runs when the caret or
-// selection moves. Neither runs for text put in with `setText`.
-function makeEditor({ parent, onChange, onSelect }) {
+// selection moves. Neither runs for text put in with `setText`. `onOpen()` runs
+// for Cmd/Ctrl+Enter and `onEscape()` for an Escape nothing else used; they
+// return whether they did anything.
+function makeEditor({ parent, onChange, onSelect, onOpen = () => false, onEscape = () => false }) {
   const CM = CodeMirror;
   const { EditorView, EditorState } = CM;
   const INDENT = "  ";
@@ -23,6 +25,33 @@ function makeEditor({ parent, onChange, onSelect }) {
     },
     provide: (field) => EditorView.decorations.from(field),
   });
+
+  // Insets: elements shown between lines, each { dom, at }, below the line that
+  // the position `at` is on. They stay when the text there is deleted.
+  class Inset extends CM.WidgetType {
+    constructor(dom) {
+      super();
+      this.dom = dom;
+    }
+    eq(other) { return other.dom === this.dom; }
+    toDOM() { return this.dom; }
+    get estimatedHeight() { return this.dom.offsetHeight || -1; }
+    ignoreEvent() { return true; } // what happens in it is its own business
+  }
+  const setInsets = CM.StateEffect.define();
+  const insets = CM.StateField.define({
+    create: () => [],
+    update(list, tr) {
+      if (tr.docChanged && list.length) list = list.map(({ dom, at }) => ({ dom, at: tr.changes.mapPos(at, 1) }));
+      for (const e of tr.effects) if (e.is(setInsets)) list = e.value;
+      return list;
+    },
+  });
+  const drawnInsets = EditorView.decorations.compute([insets, "doc"], (state) => {
+    const place = ({ dom, at }) => CM.Decoration.widget({ widget: new Inset(dom), block: true, side: 1 }).range(state.doc.lineAt(at).to);
+    return CM.Decoration.set(state.field(insets).map(place), true);
+  });
+  const ownEvent = (e) => e.target.closest(".cm-content, .inset") === view.contentDOM;
 
   // Tab indents the selected lines, or adds spaces at the caret.
   const tab = (view) => {
@@ -70,11 +99,13 @@ function makeEditor({ parent, onChange, onSelect }) {
         CM.rectangularSelection(),
         CM.highlightSelectionMatches(),
         CM.search(),
-        CM.keymap.of([{ key: "Tab", run: tab, shift: CM.indentLess }, ...CM.searchKeymap, ...CM.historyKeymap, ...CM.defaultKeymap]),
+        CM.keymap.of([{ key: "Tab", run: tab, shift: CM.indentLess }, { key: "Mod-Enter", run: () => onOpen() }, ...CM.searchKeymap, ...CM.historyKeymap, ...CM.defaultKeymap, { key: "Escape", run: () => onEscape() }]),
         EditorView.lineWrapping,
         EditorView.contentAttributes.of({ "aria-label": "Source" }),
         EditorView.domEventHandlers({ copy: copyLine, cut: copyLine, beforecopy: allowCopy, beforecut: allowCopy }),
         box,
+        insets,
+        drawnInsets,
         EditorView.updateListener.of((update) => {
           const own = update.transactions.filter((tr) => !tr.annotation(fromFile));
           if (own.some((tr) => tr.docChanged)) {
@@ -91,7 +122,7 @@ function makeEditor({ parent, onChange, onSelect }) {
   // On a blank line, stopped here: canceling it would empty the clipboard.
   for (const type of ["copy", "cut"]) {
     parent.addEventListener(type, (e) => {
-      if (view.contentDOM.contains(e.target) && caretLine(view)?.text.trim() === "") e.stopPropagation();
+      if (ownEvent(e) && caretLine(view)?.text.trim() === "") e.stopPropagation();
     }, { capture: true });
   }
 
@@ -139,6 +170,23 @@ function makeEditor({ parent, onChange, onSelect }) {
         scrollIntoView: true,
       });
       view.focus();
+    },
+    // Whether an event in the text is this editor's, not one of an inset's.
+    ownEvent,
+    addInset(dom, at) {
+      view.dispatch({ effects: setInsets.of([...view.state.field(insets), { dom, at }]) });
+    },
+    removeInset(dom) {
+      view.dispatch({ effects: setInsets.of(view.state.field(insets).filter((i) => i.dom !== dom)) });
+    },
+    // Scroll to an inset. It is only in the page while it is near what shows.
+    async revealInset(dom) {
+      const inset = view.state.field(insets).find((i) => i.dom === dom);
+      if (inset && !dom.isConnected) {
+        view.dispatch({ effects: EditorView.scrollIntoView(inset.at) });
+        await new Promise((measured) => view.requestMeasure({ read() {}, write: measured }));
+      }
+      dom.scrollIntoView({ block: "nearest" });
     },
     // Draw a box around a range of the source, or none.
     box(range) {

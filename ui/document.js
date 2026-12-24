@@ -1,5 +1,6 @@
 // A document window: one file, source | rendered (source alone when there is
-// nothing to render).
+// nothing to render). A snippet the page embeds can be edited in place too, in an
+// inset below the line that embeds it.
 //
 // Edits are saved when the window loses focus or closes, on Cmd/Ctrl+S, and
 // after 30 seconds without edits; every save commits to the corpus repo.
@@ -10,7 +11,6 @@ const view = $("document-view");
 const preview = $("preview");
 const formula = $("formula");
 const markdown = $("markdown");
-const editor = makeEditor({ parent: $("source"), onChange: edited, onSelect: caretMoved });
 
 const IDLE_SAVE_MS = 30_000;
 const PLACEHOLDER = {
@@ -20,23 +20,61 @@ const PLACEHOLDER = {
   settings: "[math]\nprelude = '''\n#let up = $smile #h(-.75em) arrow.t$\n'''",
 };
 
-let entry = null;         // the file, once loaded
-let savedText = "";       // its contents on disk, as far as this window knows
-let reportedDirty = false;
-let commitFailed = false; // the last save is not committed; retried on each save
+// A file being edited here. `id` is null for the page, and the snippet's id in an
+// inset, which is how the backend tells which file is meant.
+function makeFile(parent, id = null) {
+  const file = {
+    id,
+    entry: null,         // the file, once loaded
+    savedText: "",       // its contents on disk, as far as this window knows
+    reportedDirty: false,
+    commitFailed: false, // the last save is not committed; retried on each save
+  };
+  file.editor = makeEditor({
+    parent,
+    onChange: (change) => edited(file, change),
+    onSelect: () => caretMoved(file),
+    onOpen: () => openInset(file),
+    onEscape: () => id != null && (closeInset(file), true),
+  });
+  const { contentDOM } = file.editor.view;
+  contentDOM.addEventListener("dblclick", (e) => {
+    if (file.editor.ownEvent(e)) openReference(file);
+  });
+  contentDOM.addEventListener("blur", closeSuggestions);
+  return file;
+}
+
+function showFile(file, { text, ...entry }) {
+  file.entry = entry;
+  file.savedText = text;
+  file.editor.setText(text);
+  file.editor.unlock(PLACEHOLDER[entry.kind] ?? "", entry.kind);
+}
+
+const insets = new Map(); // id -> the file in that inset, see openInset
+const page = makeFile($("source"));
+const files = () => [page, ...insets.values()];
+// The one with the caret in it.
+const active = () => files().find((f) => f.editor.view.hasFocus) ?? page;
+
 let idleTimer = null;
 let working = Promise.resolve(); // saves and reloads, one at a time
 let renderSeq = 0;        // last render requested
 let shownSeq = 0;         // last render shown
 
-const isDirty = () => entry != null && editor.text !== savedText;
+const isDirty = (file) => file.entry != null && file.editor.text !== file.savedText;
 
 function updateState() {
-  const dirty = isDirty();
-  saveState.textContent = entry == null ? "" : dirty ? "Edited" : commitFailed ? "Saved, not committed" : "Saved";
-  if (dirty === reportedDirty) return;
-  reportedDirty = dirty;
-  invoke("set_dirty", { dirty }).catch((e) => setMessage(`Reporting unsaved changes: ${e}`, true));
+  const all = files();
+  saveState.textContent =
+    page.entry == null ? "" : all.some(isDirty) ? "Edited" : all.some((f) => f.commitFailed) ? "Saved, not committed" : "Saved";
+  for (const file of all) {
+    const dirty = isDirty(file);
+    if (dirty === file.reportedDirty) continue;
+    file.reportedDirty = dirty;
+    invoke("set_dirty", { id: file.id, dirty }).catch((e) => setMessage(`Reporting unsaved changes: ${e}`, true));
+  }
 }
 
 // ================================================================ saving
@@ -47,69 +85,84 @@ function queue(task) {
   return result;
 }
 
-// Save unsaved edits, or retry a failed commit. With `commit`, also commit a file
+// Show or clear an ongoing problem with a file.
+function setFileProblem(file, what, text) {
+  setProblem(`${what}:${file.id ?? ""}`, text && (file.id ? `${file.id}: ${text}` : text));
+}
+
+// Save unsaved edits to the page and in its insets, or retry a failed commit. With `commit`, also commit a file
 // that was changed outside this window and has no edits here. Resolves to false if edits
 // are still unsaved; they stay in the editor.
 function save({ commit = false } = {}) {
   return queue(async () => {
     clearTimeout(idleTimer);
-    const text = editor.text;
-    try {
-      if (isDirty()) {
-        const before = savedText;
-        const { commitError } = await invoke("save_document", { text });
-        savedText = text;
-        // Changed alt text renames the matching tag on the embedded file.
-        if (entry?.kind === "document") {
-          for (const change of altChanges(before, text)) {
-            emitTo(HOME, "rename-tag", change).catch((e) => setMessage(`Renaming a tag: ${e}`, true));
-          }
-        }
-        setProblem("save", null);
-        setProblem("changed", null);
-        noteCommit(commitError);
-      } else if (commitFailed || (commit && entry != null)) {
-        noteCommit((await invoke("commit_document")).commitError);
-      }
-    } catch (e) {
-      setProblem("save", `Not saved (your changes are still here): ${e}`);
-    }
+    for (const file of files()) await saveFile(file, commit);
     updateState();
-    return !isDirty();
+    return !files().some(isDirty);
   });
 }
 
-function noteCommit(error) {
-  commitFailed = Boolean(error);
-  setProblem("commit", error && `Saved but not committed: ${error}`);
+async function saveFile(file, commit) {
+  const { id } = file;
+  const text = file.editor.text;
+  try {
+    if (isDirty(file)) {
+      const before = file.savedText;
+      const { commitError } = await invoke("save_document", { id, text });
+      file.savedText = text;
+      // Changed alt text renames the matching tag on the embedded file.
+      if (file.entry.kind === "document") {
+        for (const change of altChanges(before, text)) {
+          emitTo(HOME, "rename-tag", change).catch((e) => setMessage(`Renaming a tag: ${e}`, true));
+        }
+      }
+      setFileProblem(file, "save", null);
+      setFileProblem(file, "changed", null);
+      noteCommit(file, commitError);
+    } else if (file.commitFailed || (commit && file.entry != null)) {
+      noteCommit(file, (await invoke("commit_document", { id })).commitError);
+    }
+  } catch (e) {
+    setFileProblem(file, "save", `Not saved (your changes are still here): ${e}`);
+  }
 }
 
-// Pick up changes made to the file outside this window. Unsaved edits here
+function noteCommit(file, error) {
+  file.commitFailed = Boolean(error);
+  setFileProblem(file, "commit", error && `Saved but not committed: ${error}`);
+}
+
+// Pick up changes made to the files outside this window. Unsaved edits here
 // are never replaced.
 function reload() {
   return queue(async () => {
-    try {
-      const { text } = await invoke("read_document");
-      setProblem("read", null);
-      if (text === savedText) return setProblem("changed", null);
-      if (isDirty()) {
-        setProblem("changed", "The file also changed outside this window; saving will replace that version.");
-        return;
-      }
-      savedText = text;
-      editor.setText(text);
-    } catch (e) {
-      setProblem("read", `Could not check the file: ${e}`);
-    }
+    for (const file of files()) await reloadFile(file);
   });
+}
+
+async function reloadFile(file) {
+  try {
+    const { text } = await invoke("read_document", { id: file.id });
+    setFileProblem(file, "read", null);
+    if (text === file.savedText) return setFileProblem(file, "changed", null);
+    if (isDirty(file)) {
+      setFileProblem(file, "changed", "The file also changed outside this window; saving will replace that version.");
+      return;
+    }
+    file.savedText = text;
+    file.editor.setText(text);
+  } catch (e) {
+    setFileProblem(file, "read", `Could not check the file: ${e}`);
+  }
 }
 
 // ================================================================ rendering
 
 function requestRender() {
-  if (entry == null || PLAIN.has(entry.kind)) return;
+  if (page.entry == null || PLAIN.has(page.entry.kind)) return;
   renderSeq += 1;
-  invoke("request_render", { seq: renderSeq, kind: entry.kind, text: editor.text })
+  const unsaved = Object.fromEntries([...insets.values()].filter(isDirty).map((f) => [f.id, f.editor.text]));
+  invoke("request_render", { seq: renderSeq, kind: page.entry.kind, text: page.editor.text, unsaved })
     .catch((e) => setMessage(`Requesting a render: ${e}`, true, "render"));
 }
 
@@ -129,11 +182,32 @@ on("render", (result) => {
   } else {
     markdown.innerHTML = result.html; // backend escapes raw HTML in Markdown
     markdown.hidden = false;
+    for (const inset of insets.values()) keepLastGood(inset);
     if (picked) drawPicked();
   }
   preview.classList.remove("stale");
   clearMessage("render");
 });
+
+// While what is typed in an inset has an error, the page goes on showing its last
+// good rendering, dimmed, and the inset says what went wrong.
+function keepLastGood(inset) {
+  let problem = "";
+  [...markdown.querySelectorAll(`.embed[data-id="${inset.id}"]`)].forEach((el, i) => {
+    if (!el.classList.contains("embed-error")) {
+      inset.good[i] = el.outerHTML;
+      return;
+    }
+    problem ||= el.title;
+    if (!inset.good[i]) return;
+    el.insertAdjacentHTML("afterend", inset.good[i]);
+    el.nextElementSibling.classList.add("stale");
+    el.nextElementSibling.title = problem;
+    el.remove();
+  });
+  inset.problem.textContent = problem;
+  inset.problem.title = problem;
+}
 
 // ================================================================ references
 
@@ -144,10 +218,6 @@ const REFERENCE = /!\[([^\]\n]*)\]\(\s*([0-9a-z]{6})\s*\)/g;
 // nth reference in the source is the nth embed of that id in the preview),
 // or, for an embed nested inside another, that element.
 let picked = null;
-
-function references() {
-  return referencesIn(editor.text);
-}
 
 function referencesIn(text) {
   return [...text.matchAll(REFERENCE)].map((m) => ({ alt: m[1], id: m[2], start: m.index, end: m.index + m[0].length }));
@@ -184,8 +254,8 @@ function pick(p) {
 
 function drawPicked() {
   // The source: a box around the reference.
-  const ref = picked && !picked.el && references().filter((r) => r.id === picked.id)[picked.n];
-  editor.box(ref || null);
+  const ref = picked && !picked.el && referencesIn(page.editor.text).filter((r) => r.id === picked.id)[picked.n];
+  page.editor.box(ref || null);
   // The preview: an outline around the embed.
   for (const el of markdown.querySelectorAll(".embed.picked")) el.classList.remove("picked");
   if (!picked) return;
@@ -193,9 +263,10 @@ function drawPicked() {
   el?.classList.add("picked");
 }
 
-function referenceAtCaret() {
+function referenceAtCaret({ entry, editor }) {
+  if (entry?.kind !== "document") return undefined;
   const at = editor.selection?.from;
-  const refs = references();
+  const refs = referencesIn(editor.text);
   const ref = refs.find((r) => r.start <= at && at <= r.end);
   return ref && { ...ref, n: refs.filter((r) => r.id === ref.id).indexOf(ref) };
 }
@@ -204,13 +275,14 @@ function openSnippet(id) {
   invoke("open_snippet", { id }).catch((e) => setMessage(`Opening ${id}: ${e}`, true));
 }
 
-editor.view.contentDOM.addEventListener("click", () => {
-  if (entry?.kind === "document") pick(referenceAtCaret() ?? null);
+page.editor.view.contentDOM.addEventListener("click", (e) => {
+  if (page.editor.ownEvent(e) && page.entry?.kind === "document") pick(referenceAtCaret(page) ?? null);
 });
 // A double-click on a reference's alt text, `![alt]`, selects all of it to
 // type over; on the rest, `(id)`, opens the snippet.
-editor.view.contentDOM.addEventListener("dblclick", () => {
-  const ref = entry?.kind === "document" && referenceAtCaret();
+function openReference(file) {
+  const { editor } = file;
+  const ref = referenceAtCaret(file);
   if (!ref) return;
   const alt = ref.start + "![".length;
   const altEnd = alt + ref.alt.length;
@@ -218,6 +290,136 @@ editor.view.contentDOM.addEventListener("dblclick", () => {
   // Undo the word selection a double-click makes, so typing cannot replace it.
   editor.select(editor.selection.to);
   openSnippet(ref.id);
+}
+
+// ================================================================ insets
+
+// Open the snippet whose reference the caret is in, in an inset below that line.
+// Returns whether there is one.
+function openInset(host) {
+  const ref = referenceAtCaret(host);
+  if (!ref) return false;
+  showInset(host, ref).catch((e) => setMessage(`Opening ${ref.id}: ${e}`, true));
+  return true;
+}
+
+const opening = new Set(); // ids asked for, not here yet
+
+async function showInset(host, ref) {
+  const { id } = ref;
+  if (insets.has(id)) return focusInset(id);
+  if (id === page.entry.parsed?.id) return setMessage(`${id} is the page this window shows`, true);
+  if (opening.has(id)) return;
+  opening.add(id);
+  try {
+    // Edits so far are kept up with, wherever the reference has moved to.
+    const read = await invoke("hold_snippet", { id });
+    if (!read) return; // shown where it was already open
+    const inset = makeInset(host, id);
+    insets.set(id, inset);
+    showFile(inset, read);
+    labelInset(inset);
+    const now = referencesIn(host.editor.text).filter((r) => r.id === id);
+    const at = (now[ref.n] ?? now[0])?.start ?? host.editor.view.state.selection.main.head;
+    host.editor.addInset(inset.dom, at);
+    if (host === page) pick(ref);
+    await focusInset(id);
+    requestRender();
+  } finally {
+    opening.delete(id);
+  }
+}
+
+function makeInset(host, id) {
+  const make = (tag, className, props = {}) => Object.assign(document.createElement(tag), { className, ...props });
+  const dom = make("div", "inset");
+  const header = make("div", "inset-header");
+  const inset = Object.assign(makeFile(dom, id), {
+    host,     // the file it is embedded in
+    dom,
+    good: [], // the HTML of its embeds in the page when they last rendered
+    name: make("span", "inset-name"),
+    others: make("span", "inset-others"),
+    problem: make("span", "inset-problem"),
+  });
+  const pop = make("button", "", { type: "button", textContent: "↗", title: "Open in its own window" });
+  const close = make("button", "", { type: "button", textContent: "×", title: "Save and close (Escape)" });
+  pop.addEventListener("click", async () => {
+    if (await closeInset(inset)) openSnippet(id);
+  });
+  close.addEventListener("click", () => closeInset(inset));
+  header.append(inset.name, inset.others, inset.problem, pop, close);
+  dom.prepend(header);
+  // Editors measure their lines, so they have to know when one in them grows.
+  inset.sized = new ResizeObserver(() => host.editor.view.requestMeasure());
+  inset.sized.observe(dom);
+  return inset;
+}
+
+// Say which snippet it is, and which other pages an edit to it will change.
+async function labelInset(inset) {
+  const { id, entry, host } = inset;
+  inset.name.textContent = [id, ...(entry.parsed?.tags ?? []).map(tagText)].join(" · ");
+  inset.name.title = entry.name;
+  try {
+    const { callers, errors } = await invoke("referenced_by", { name: entry.name });
+    const others = (callers ?? []).filter((c) => c.entry.name !== host.entry.name);
+    inset.others.textContent = others.length === 0 ? "" : `also in ${others.length} other page${others.length === 1 ? "" : "s"}`;
+    inset.others.title = others.map((c) => c.entry.name).join("\n");
+    if (errors.length > 0) setMessage(`Looking for other pages with ${id}: ${errors.join("; ")}`, true);
+  } catch (e) {
+    setMessage(`Looking for other pages with ${id}: ${e}`, true);
+  }
+}
+
+async function focusInset(id) {
+  const inset = insets.get(id);
+  if (!inset) return;
+  const around = [];
+  for (let f = inset; f.host; f = f.host) around.unshift(f);
+  for (const f of around) await f.host.editor.revealInset(f.dom);
+  inset.editor.view.focus();
+}
+
+const insetsIn = (host) => [...insets.values()].filter((f) => f.host === host);
+
+// Save, then close it and those in it. Resolves to false, leaving it open, if
+// edits in it could not be saved.
+async function closeInset(inset) {
+  await save();
+  if (holdsEdits(inset)) return false;
+  const hadFocus = inset.dom.contains(document.activeElement);
+  dropInset(inset);
+  if (hadFocus) inset.host.editor.view.focus();
+  requestRender();
+  return true;
+}
+
+const holdsEdits = (inset) => (insets.get(inset.id) === inset && isDirty(inset)) || insetsIn(inset).some(holdsEdits);
+
+function dropInset(inset) {
+  for (const inner of insetsIn(inset)) dropInset(inner);
+  if (insets.get(inset.id) === inset) {
+    insets.delete(inset.id);
+    invoke("release_snippet", { id: inset.id }).catch((e) => setMessage(`Closing ${inset.id}: ${e}`, true));
+  }
+  for (const what of ["save", "changed", "read"]) setFileProblem(inset, what, null);
+  inset.sized.disconnect();
+  inset.host.editor.removeInset(inset.dom);
+  inset.editor.view.destroy();
+  updateState();
+}
+
+// Its file was opened from elsewhere, or is to be shown again.
+on("show-inset", (id) => {
+  if (insets.has(id)) focusInset(id);
+});
+// Its file was deleted. Edits to snippets inside it are still saved.
+on("inset-deleted", async (id) => {
+  const inset = insets.get(id);
+  if (!inset) return;
+  insets.delete(id);
+  await closeInset(inset);
 });
 
 // Source beside the rendering, or above it in a narrow window (see style.css).
@@ -259,22 +461,20 @@ preview.addEventListener("dblclick", (e) => {
   }
 });
 
-// ================================================================ wiring
-
 // ================================================================ @@ commands
 
 const COMMAND_AT_CARET = new RegExp(`@@(${Object.keys(COMMANDS).join("|")})$`);
 
 // Where the caret is; null with text selected or several carets.
-function caret() {
+function caret({ editor }) {
   const at = editor.selection;
   return at && at.from === at.to ? at.from : null;
 }
 
-function commandAtCaret() {
-  const end = caret();
-  if (entry?.kind !== "document" || end == null) return null;
-  const match = COMMAND_AT_CARET.exec(editor.text.slice(Math.max(0, end - 12), end));
+function commandAtCaret(file) {
+  const end = caret(file);
+  if (file.entry?.kind !== "document" || end == null) return null;
+  const match = COMMAND_AT_CARET.exec(file.editor.text.slice(Math.max(0, end - 12), end));
   return match && { ...COMMANDS[match[1]], text: match[0], start: end - match[0].length };
 }
 
@@ -282,7 +482,7 @@ const tagText = (tag) => (tag.value == null ? tag.key : `${tag.key}=${tag.value}
 
 // Create a file and put its embed in place of `text`, at `start`. The file is
 // opened, unless `content` says what it holds already.
-async function runCommand({ kind, role, text, start, content = null }) {
+async function runCommand({ entry, editor }, { kind, role, text, start, content = null }) {
   const tags = [...(entry.parsed?.tags ?? []).map(tagText), role];
   let made;
   try {
@@ -313,6 +513,8 @@ async function runCommand({ kind, role, text, start, content = null }) {
 // Move the selected text to a new math snippet, embedded in its place. Spaces
 // at its ends stay in the document; an $equation$ loses its dollars. With nothing selected, the same as @@math.
 function mathFromSelection() {
+  const file = active();
+  const { entry, editor } = file;
   if (entry?.kind !== "document") {
     return setMessage("Math snippets can only be made in a Markdown document", true);
   }
@@ -321,7 +523,7 @@ function mathFromSelection() {
   const selected = editor.text.slice(at.from, at.to);
   const text = selected.trim();
   const start = at.from + (text ? selected.indexOf(text) : 0);
-  runCommand({ ...COMMANDS.math, text, start, content: text.replace(/^(\$\$?)([^$]+)\1$/, "$2").trim() || null });
+  runCommand(file, { ...COMMANDS.math, text, start, content: text.replace(/^(\$\$?)([^$]+)\1$/, "$2").trim() || null });
 }
 
 // ================================================================ @ snippets
@@ -330,41 +532,43 @@ function mathFromSelection() {
 const suggestView = $("suggest");
 const MOST_SUGGESTED = 50;
 
-let suggesting = null;     // { start, end, found, at }: the text to replace, and the list
+let suggesting = null;     // { file, start, end, found, at }: the text to replace, and the list
 let snippets = null;       // the corpus's files, read again for each "@"
-let snippetsFor = null;    // where the "@" is that they were read for
-let dismissedAt = null;    // an "@" whose list was closed with Escape
+let snippetsFor = null;    // where the "@" is, as { file, start }, that they were read for
+let dismissed = null;      // an "@", as { file, start }, whose list was closed with Escape
 
-function queryAtCaret() {
-  const end = caret();
-  if (entry?.kind !== "document" || end == null) return null;
-  const query = QUERY_AT_CARET.exec(editor.text.slice(Math.max(0, end - 70), end))?.[1];
-  return query == null ? null : { query, start: end - query.length - 1, end };
+function queryAtCaret(file) {
+  const end = caret(file);
+  if (file.entry?.kind !== "document" || end == null) return null;
+  const query = QUERY_AT_CARET.exec(file.editor.text.slice(Math.max(0, end - 70), end))?.[1];
+  return query == null ? null : { file, query, start: end - query.length - 1, end };
 }
 
-async function updateSuggestions() {
-  const at = queryAtCaret();
+async function updateSuggestions(file) {
+  const at = queryAtCaret(file);
   if (!at) {
-    snippetsFor = dismissedAt = null;
+    snippetsFor = dismissed = null;
     return closeSuggestions();
   }
-  if (at.start === dismissedAt) return;
-  if (snippetsFor !== at.start) {
-    snippetsFor = at.start;
+  const same = (other) => other?.file === file && other.start === at.start;
+  if (same(dismissed)) return;
+  if (!same(snippetsFor)) {
+    const reading = { file, start: at.start };
+    snippetsFor = reading;
     snippets = null;
     try {
       const read = await invoke("list_snippets");
-      if (snippetsFor !== at.start) return; // another "@" by now
+      if (snippetsFor !== reading) return; // another "@" by now
       snippets = read;
     } catch (e) {
       snippetsFor = null;
       return setMessage(`Listing snippets: ${e}`, true);
     }
-    return updateSuggestions(); // more may have been typed meanwhile
+    return updateSuggestions(file); // more may have been typed meanwhile
   }
   if (!snippets) return; // still reading
-  const others = snippets.filter((s) => s.name !== entry.name);
-  const found = suggestions(others, at.query, (entry.parsed?.tags ?? []).map(tagText));
+  const others = snippets.filter((s) => s.name !== file.entry.name);
+  const found = suggestions(others, at.query, (file.entry.parsed?.tags ?? []).map(tagText));
   if (found.length === 0) return closeSuggestions();
   suggesting = { ...at, found, at: 0 };
   drawSuggestions();
@@ -376,7 +580,7 @@ function closeSuggestions() {
 }
 
 function drawSuggestions() {
-  const { found, start } = suggesting;
+  const { file: { editor }, found, start } = suggesting;
   const rows = found.slice(0, MOST_SUGGESTED).map(({ entry: file, tags, own }, i) => {
     const row = document.createElement("div");
     row.className = "option";
@@ -428,7 +632,7 @@ function selectSuggestion(i) {
 }
 
 function embedSuggestion(i) {
-  const { start, end, found } = suggesting;
+  const { file: { editor }, start, end, found } = suggesting;
   const { entry: file, alt } = found[i];
   closeSuggestions();
   editor.replace(start, end, `![${alt}](${file.parsed.id})`);
@@ -441,28 +645,27 @@ $("source").addEventListener("keydown", (e) => {
   else if (e.key === "ArrowDown") selectSuggestion(suggesting.at + 1);
   else if (e.key === "ArrowUp") selectSuggestion(suggesting.at - 1);
   else if (e.key === "Escape") {
-    dismissedAt = suggesting.start;
+    dismissed = suggesting;
     closeSuggestions();
   } else return;
   e.preventDefault();
   e.stopPropagation();
 }, { capture: true });
 // The caret left the "@…", by a click or the arrow keys.
-function caretMoved() {
-  if (suggesting && queryAtCaret()?.end !== suggesting.end) closeSuggestions();
+function caretMoved(file) {
+  if (suggesting?.file === file && queryAtCaret(file)?.end !== suggesting.end) closeSuggestions();
 }
 // A click in the list must not take the caret from the editor.
 suggestView.addEventListener("mousedown", (e) => e.preventDefault());
-editor.view.contentDOM.addEventListener("blur", closeSuggestions);
-editor.view.scrollDOM.addEventListener("scroll", closeSuggestions);
+page.editor.view.scrollDOM.addEventListener("scroll", closeSuggestions);
 
-function edited({ typed }) {
+function edited(file, { typed }) {
   if (picked) drawPicked();
   // Undo and redo can bring a command's text back; that must not run it again.
-  typed &&= !editor.view.composing;
-  const command = typed && commandAtCaret();
-  if (command) runCommand(command);
-  if (typed) updateSuggestions();
+  typed &&= !file.editor.view.composing;
+  const command = typed && commandAtCaret(file);
+  if (command) runCommand(file, command);
+  if (typed) updateSuggestions(file);
   else closeSuggestions();
   updateState();
   requestRender();
@@ -500,30 +703,30 @@ on("save-now", async (token) => {
 on("prelude-changed", requestRender);
 // Another file was saved, created or deleted: embeds may show it.
 on("snippets-changed", () => {
-  if (entry?.kind === "document") requestRender();
+  if (page.entry?.kind === "document") requestRender();
 });
 on("renamed", (renamed) => {
-  entry = renamed;
+  const inset = insets.get(renamed.parsed?.id);
+  if (!inset) return void (page.entry = renamed);
+  inset.entry = renamed;
+  labelInset(inset);
 });
 
 onClose(async () => {
   if (await save()) return true;
   return confirmAction(
-    "This file could not be saved. Close anyway and lose the unsaved changes?",
+    `${insets.size > 0 ? "Some changes here" : "This file"} could not be saved. Close anyway and lose the unsaved changes?`,
     "Unsaved changes",
     "Close Anyway",
   );
 });
 
 invoke("read_document")
-  .then(({ text, ...file }) => {
-    entry = file;
-    savedText = text;
-    editor.setText(text);
-    editor.unlock(PLACEHOLDER[file.kind] ?? "", file.kind);
-    view.classList.toggle("plain", PLAIN.has(file.kind));
+  .then((read) => {
+    showFile(page, read);
+    view.classList.toggle("plain", PLAIN.has(read.kind));
     updateState();
     requestRender();
-    editor.view.focus();
+    page.editor.view.focus();
   })
-  .catch((e) => setProblem("read", `Could not open the file: ${e}`));
+  .catch((e) => setFileProblem(page, "read", `Could not open the file: ${e}`));

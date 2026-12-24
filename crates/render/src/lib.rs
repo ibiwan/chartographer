@@ -60,13 +60,16 @@ pub enum Owner {
     /// An equation written in a document: whose render the document is, and the
     /// equation's text.
     Equation(Box<Owner>, String),
+    /// A snippet's unsaved text, shown in a document: whose render the document
+    /// is, and the snippet's id.
+    Unsaved(Box<Owner>, String),
 }
 
 impl Owner {
     /// The file or window this belongs to.
     pub fn root(&self) -> &Owner {
         match self {
-            Owner::Equation(document, _) => document.root(),
+            Owner::Equation(document, _) | Owner::Unsaved(document, _) => document.root(),
             owner => owner,
         }
     }

@@ -20,7 +20,7 @@ let tagStats = null;       // tag frequencies across the corpus
 let selected = null;       // name of the highlighted file
 let selectedKey = null;    // which of its rows was picked (a file can have several)
 let rows = [];             // the file list's rows as drawn, from tree.js
-let documents = [];        // open document windows: { label, name, dirty }
+let documents = [];        // open files: { label, name, dirty, inset }, an inset being inside another's window
 // Commits made from this window that failed: name -> "created" | "corpus", or
 // for a rename { change: "tags" | "moved" | "imported", from }. Retried
 // whenever the files are listed. (Documents retry their own saves.)
@@ -78,7 +78,8 @@ function updateStatus() {
     applyMark(li, li.dataset.name);
   }
   const unsaved = documents.filter((d) => d.dirty).length;
-  const parts = [documents.length && `${documents.length} open`, unsaved && `${unsaved} unsaved`];
+  const windows = documents.filter((d) => !d.inset).length;
+  const parts = [windows && `${windows} open`, unsaved && `${unsaved} unsaved`];
   saveState.textContent = parts.filter(Boolean).join(" · ");
 }
 
