@@ -171,16 +171,19 @@ document.addEventListener("keydown", (e) => {
   if (!e.repeat && !newFormula.disabled) saveAll().catch((err) => setMessage(`Saving: ${err}`, true));
 });
 
-// Close every document, asking first if any has unsaved changes and again if any
-// cannot be saved. They open again with the corpus. Resolves to false if the user cancelled.
-async function closeDocuments(title, action) {
+// Close every document, asking first if any has unsaved changes, or if `always`, and
+// again if any cannot be saved. They open again with the corpus. Resolves to false
+// if the user cancelled.
+async function closeDocuments(title, action, { always = false } = {}) {
   documents = await invoke("open_documents");
   if (documents.length === 0) return true;
+  const windows = documents.filter((d) => !d.inset).length;
   const unsaved = documents.filter((d) => d.dirty).length;
-  if (unsaved > 0) {
-    const text = `${unsaved} open document${unsaved === 1 ? " has" : "s have"} unsaved changes, which will be saved first.`;
-    if (!(await confirmAction(text, title, action))) return false;
-  }
+  const text = [
+    always && `${windows} other window${windows === 1 ? " is" : "s are"} open and will close too.`,
+    unsaved > 0 && `${unsaved} open document${unsaved === 1 ? " has" : "s have"} unsaved changes, which will be saved first.`,
+  ].filter(Boolean).join(" ");
+  if (text && !(await confirmAction(text, title, action))) return false;
   const open = await invoke("open_documents"); // some may have closed meanwhile
   const saved = await Promise.all(open.map(saveDocument));
   const failed = open.filter((_, i) => !saved[i]).map((d) => d.name);
@@ -1178,7 +1181,19 @@ on("created", ({ name, commitError }) => {
   refreshReferencedBy();
 });
 
-onClose(() => closeDocuments("Close this corpus?", "Close All"));
+// Quitting closes this window too, but then the others are meant to close: it asks
+// only about unsaved changes. Closing just this window may be a slip.
+let quitting = false;
+on("quitting", () => (quitting = true));
+onClose(async () => {
+  try {
+    return await (quitting
+      ? closeDocuments("Quit?", "Quit")
+      : closeDocuments("Close this corpus?", "Close All", { always: true }));
+  } finally {
+    quitting = false;
+  }
+});
 
 inspect(null);
 invoke("current_corpus")

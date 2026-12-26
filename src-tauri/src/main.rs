@@ -1048,8 +1048,10 @@ fn main() {
                 return;
             }
             match app.get_webview_window(HOME) {
-                // Forward first: it may have to ask something.
+                // Forward first: it may have to ask something. It asks more when it
+                // is only being closed, so it is told that this is quitting.
                 Some(home) => {
+                    send(app, HOME, "quitting", ());
                     let closing = home.unminimize().and_then(|()| home.set_focus()).and_then(|()| home.close());
                     if let Err(e) = closing {
                         eprintln!("could not close the home window: {e}");
