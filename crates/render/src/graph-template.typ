@@ -10,7 +10,7 @@
 //   axes: none (or "x", "y"),
 //   area(f, 1, 3), boxes(f, 0, 4, 4, from: "right"), traps(f, 0, 4, 4),
 //   mark(1, f(1), label: $P$), tick(2, label: $c$), ytick(3),
-//   vline(2, label: $c$, dashed: true), vline(3, to: f),
+//   vline(2, label: $c$, dashed: true), vline(3, to: f), vline(3, from: f),
 //   hline(2, label: $L$, dashed: true), hline(f(3), to: 3),
 //   note(2, 1, $A$),
 // Instead of through, straight lines and other parts:

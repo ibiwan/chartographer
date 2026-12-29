@@ -11,7 +11,8 @@
 // It may be none where it is undefined; nothing is drawn there.
 
 /// A smooth function through points, given in order of x. It goes on in a
-/// straight line past the first and last.
+/// straight line past the first and last. Its peaks may be beside the points, and
+/// higher: this is a natural cubic spline, which has no sudden changes of bend.
 #let through(..points) = {
   let p = points.pos()
   let n = p.len()
@@ -19,21 +20,31 @@
   for i in range(n - 1) {
     assert(p.at(i).at(0) < p.at(i + 1).at(0), message: "through: points must go from left to right")
   }
-  let slopes = range(n).map(i => {
-    let (a, b) = (p.at(calc.max(i - 1, 0)), p.at(calc.min(i + 1, n - 1)))
-    (b.at(1) - a.at(1)) / (b.at(0) - a.at(0))
-  })
+  // Of each gap: its width, and the slope straight across it.
+  let h = range(n - 1).map(i => p.at(i + 1).at(0) - p.at(i).at(0))
+  let across = range(n - 1).map(i => (p.at(i + 1).at(1) - p.at(i).at(1)) / h.at(i))
+  // The second derivative at each point, 0 at the ends. That the slopes on both
+  // sides of a point agree gives one equation for each point between, with its
+  // neighbors' in it: solved from the first to the last, then back.
+  let (c, d) = ((0,), (0,))
+  for i in range(1, n - 1) {
+    let m = 2 * (h.at(i - 1) + h.at(i)) - h.at(i - 1) * c.at(i - 1)
+    c.push(h.at(i) / m)
+    d.push((6 * (across.at(i) - across.at(i - 1)) - h.at(i - 1) * d.at(i - 1)) / m)
+  }
+  let bend = (0,) * n
+  for i in range(1, n - 1).rev() { bend.at(i) = d.at(i) - c.at(i) * bend.at(i + 1) }
+  let first-slope = across.first() - h.first() * bend.at(1) / 6
+  let last-slope = across.last() + h.last() * bend.at(n - 2) / 6
   let curve-through-points(x) = {
     if x == "range" { return (p.first().at(0), p.last().at(0)) }
-    if x <= p.first().at(0) { return p.first().at(1) + (x - p.first().at(0)) * slopes.first() }
-    if x >= p.last().at(0) { return p.last().at(1) + (x - p.last().at(0)) * slopes.last() }
+    if x <= p.first().at(0) { return p.first().at(1) + (x - p.first().at(0)) * first-slope }
+    if x >= p.last().at(0) { return p.last().at(1) + (x - p.last().at(0)) * last-slope }
     let i = 0
     while x > p.at(i + 1).at(0) { i += 1 }
-    let ((x0, y0), (x1, y1)) = (p.at(i), p.at(i + 1))
-    let h = x1 - x0
-    let t = (x - x0) / h
-    let (t2, t3) = (t * t, t * t * t)
-    (2 * t3 - 3 * t2 + 1) * y0 + (3 * t2 - 2 * t3) * y1 + h * ((t3 - 2 * t2 + t) * slopes.at(i) + (t3 - t2) * slopes.at(i + 1))
+    let (since, left) = (x - p.at(i).at(0), p.at(i + 1).at(0) - x)
+    let part(i, gap, t) = bend.at(i) * t * (t * t / gap - gap) / 6 + p.at(i).at(1) * t / gap
+    part(i, h.at(i), left) + part(i + 1, h.at(i), since)
   }
   curve-through-points
 }
@@ -214,21 +225,22 @@
 /// under a curve has its color, and others under it have the next ones not in use.
 #let area(f, a, b, to: none, color: auto) = (kind: "area", f: f, a: a, b: b, to: to, color: color)
 /// n rectangles from a to b, as high as f at their "left", "right" or "middle".
-#let boxes(f, a, b, n, from: "left") = {
+/// They are outlines, shaded if given a color.
+#let boxes(f, a, b, n, from: "left", color: none) = {
   assert(from in ("left", "right", "middle"), message: "boxes: from is \"left\", \"right\" or \"middle\"")
-  (kind: "boxes", f: f, a: a, b: b, n: n, from: from)
+  (kind: "boxes", f: f, a: a, b: b, n: n, from: from, color: color)
 }
 /// n trapezoids from a to b, with their corners on f.
-#let traps(f, a, b, n) = (kind: "boxes", f: f, a: a, b: b, n: n, from: "both")
+#let traps(f, a, b, n, color: none) = (kind: "boxes", f: f, a: a, b: b, n: n, from: "both", color: color)
 /// A dot at (x, y); an empty one if open.
 #let mark(x, y, label: none, side: top, open: false) = (
   kind: "mark", x: x, y: y, label: label, side: side, open: open,
 )
-/// A vertical line at x, all the way up the graph; or from the x axis to a height,
-/// or to a curve. Its label goes above it, or below with side: bottom.
-#let vline(x, to: auto, label: none, side: top, dashed: false, color: auto) = {
+/// A vertical line at x, all the way up the graph; or between two ends, each a
+/// height or a curve. With only `to`, it starts at the x axis. Its label goes above it, or below with side: bottom.
+#let vline(x, from: auto, to: auto, label: none, side: top, dashed: false, color: auto) = {
   assert(side in (top, bottom), message: "vline: side is top or bottom")
-  (kind: "vline", x: x, to: to, label: label, side: side, dashed: dashed, color: color)
+  (kind: "vline", x: x, from: from, to: to, label: label, side: side, dashed: dashed, color: color)
 }
 /// A horizontal line at height y, all the way across the graph; or between two xs.
 /// With only `to`, it starts at the y axis. Its label goes at its right end.
@@ -305,8 +317,10 @@
       if it.kind == "plot" { ys += defined(shape(it.f)).map(p => p.at(1)) }
       if it.kind in ("mark", "note", "hline") { ys.push(it.y) }
       if it.kind == "vline" {
-        if type(it.to) == function { ys += defined(((it.x, value(it.to, it.x)),)).map(p => p.at(1)) }
-        else if it.to != auto { ys.push(it.to) }
+        for end in (it.from, it.to) {
+          if type(end) == function { ys += defined(((it.x, value(end, it.x)),)).map(p => p.at(1)) }
+          else if end != auto { ys.push(end) }
+        }
       }
     }
     let (low, high) = (calc.min(..ys), calc.max(..ys))
@@ -435,7 +449,7 @@
               (v, v)
             }
             let _ = whole("boxes", ((l, hl), (r, hr)))
-            line-through(((l, ay), (l, hl), (r, hr), (r, ay), (l, ay)), stroke: 0.7pt + ink, fill: ink.transparentize(90%))
+            line-through(((l, ay), (l, hl), (r, hr), (r, ay), (l, ay)), stroke: 0.7pt + ink, fill: if it.color != none { it.color.transparentize(70%) })
           }
         }
       }
@@ -470,9 +484,11 @@
         }
       }
       if it.kind != "vline" { continue }
-      let end = if type(it.to) == function { value(it.to, it.x) } else { it.to }
-      assert(end != none, message: "vline: the function is undefined at x = " + str(it.x))
-      let (low, high) = if end == auto { (y0, y1) } else { (calc.min(ay, end), calc.max(ay, end)) }
+      let (from, to) = (it.from, it.to).map(end => if type(end) == function { value(end, it.x) } else { end })
+      assert(none not in (from, to), message: "vline: the function is undefined at x = " + str(it.x))
+      if from == auto { from = if to == auto { y0 } else { ay } }
+      if to == auto { to = y1 }
+      let (low, high) = (calc.min(from, to), calc.max(from, to))
       straight(it, (it.x, low), (it.x, high))
       if it.label != none {
         let (y, down) = if it.side == top { (high, -1) } else { (low, 1) }

@@ -473,7 +473,7 @@ mod tests {
             "note(1, 2, $A_1$), note(2, 1, [some words], color: blue)",
             "axes: none, names: ($x$, $y$), numbers: 1, plot(x => x)",
             "mark(1, 2, label: $P$, side: right, open: true), tick(2, label: $c$), ytick(1)",
-            "y: (-2, 2), vline(1), vline(2, label: $c$, side: bottom, dashed: true), vline(3, to: -1), vline(1, to: x => x, color: blue)",
+            "y: (-2, 2), vline(1), vline(2, label: $c$, side: bottom, dashed: true), vline(3, to: -1), vline(3, from: 1), vline(1, from: x => 2 * x, to: 1), vline(1, to: x => x, color: blue)",
         ] {
             assert!(graph(body).is_ok(), "{body}: {:?}", graph(body));
         }
@@ -488,6 +488,7 @@ mod tests {
             ("plot(pieces(parabola((1, 0), (3, 4))))", "starts with a point"),
             ("area(pieces((0, 1), (2, 3)), 0, 3)", "undefined at x = 2.0"),
             ("vline(3, to: pieces((0, 1), (2, 3)))", "undefined at x = 3"),
+            ("vline(3, from: pieces((0, 1), (2, 3)))", "undefined at x = 3"),
         ] {
             let e = graph(body).unwrap_err();
             assert!(e[0].message.contains(why), "{body}: {e:?}");
@@ -509,6 +510,10 @@ mod tests {
             let fills: Vec<&str> = svg.split("fill=\"").skip(1).map(|f| f.split('"').next().unwrap()).filter(|f| f.len() == 9).map(|f| &f[..7]).collect();
             assert_eq!(fills, colors.into_iter().filter(|c| !c.is_empty()).collect::<Vec<_>>(), "{areas}");
         }
+        // Boxes are empty unless given a color.
+        let shaded = |body: &str| graph(body).unwrap().light.matches("fill=\"#0000ff").count();
+        assert_eq!(shaded("boxes(x => x, 1, 4, 3), traps(x => x, 1, 4, 3)"), 0);
+        assert_eq!(shaded("boxes(x => x, 1, 4, 3, color: rgb(\"#0000ff\")), traps(x => x, 1, 4, 2, color: rgb(\"#0000ff\"))"), 5);
         // What is not a function is drawn all the same, with a warning.
         let drawn = |body: &str| {
             let r = graph(body).unwrap_or_else(|e| panic!("{body}: {e:?}"));
@@ -543,9 +548,20 @@ mod tests {
         ] {
             same(body, &format!("x: {x}, {body}"));
         }
+        // An end not given is the axis, or the edge that `from` leaves.
+        same("y: (-2, 4), vline(1, to: 2)", "y: (-2, 4), vline(1, from: 0, to: 2)");
+        same("y: (-2, 4), vline(1, from: x => 2 * x)", "y: (-2, 4), vline(1, from: 2, to: 4)");
+        same("y: (-2, 4), vline(1)", "y: (-2, 4), vline(1, from: -2, to: 4)");
         // A swing ends where it should, and what is not a function still has heights.
         let checks = "#import \"graph.typ\": *\n#let half = pieces((2, 0), swing((4, 0), 180))\n#assert.eq(half(6), 0)\n#assert.eq(half(4), 2)\n#assert.eq(half(7), none)\n\
                       #let loop = pieces((2, 0), swing((4, 0), 360))\n#assert.eq(loop(4), 2)";
+        render(checks, MathStyle::Display).unwrap();
+        // A curve goes through its points, with no jump in its slope or bend.
+        let checks = "#import \"graph.typ\": *\n#let points = ((0, -2), (2, 1), (3, -2), (6, 3), (7, 1))\n#let f = through(..points)\n\
+                      #let near(a, b) = assert(calc.abs(a - b) < 0.01, message: repr((a, b)))\n#let d = 0.0001\n\
+                      #let slope(x) = (f(x + d) - f(x - d)) / (2 * d)\n#let bend(x) = (slope(x + 10 * d) - slope(x - 10 * d)) / (20 * d)\n\
+                      #for (x, y) in points { near(f(x), y); near(slope(x - 3 * d), slope(x + 3 * d)); assert(calc.abs(bend(x - 0.002) - bend(x + 0.002)) < 0.1) }\n\
+                      #near(bend(-1), 0)\n#near(bend(8), 0)\n#let line = through((0, 1), (2, 5))\n#near(line(1), 3)\n#near(line(3), 7)";
         render(checks, MathStyle::Display).unwrap();
         // Mistakes are shown where they are in the snippet, not in graph.typ.
         let wrong = "#import \"graph.typ\": *\n#let f = through((1, 1), (0, 0))\n#graph(plot(f))";
