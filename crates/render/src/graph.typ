@@ -4,7 +4,8 @@
 //
 // and draws with #graph(..), which takes the things to draw, in this file's
 // order: areas and boxes go under the axes, straight lines (vline, hline) over
-// those, then curves, marks and notes.
+// those, then curves, marks, arrows
+// and notes.
 //
 // A curve is a function: x => x * x, or through((0, 1), (2, 3), ..) for a smooth
 // one through some points, or pieces(..) for one made of lines and other parts.
@@ -247,6 +248,14 @@
 #let hline(y, from: auto, to: auto, label: none, dashed: false, color: auto) = {
   (kind: "hline", y: y, from: from, to: to, label: label, dashed: dashed, color: color)
 }
+/// An arrow from one point to another, each (x, y), in any direction. The label goes
+/// beside its middle: above it, or to the right of an upright one, unless given a
+/// side. arrows: "start" or "both" for heads elsewhere.
+#let arrowline(from, to, label: none, side: auto, arrows: "end", dashed: false, color: auto) = {
+  assert(arrows in ("start", "end", "both"), message: "arrowline: arrows is \"start\", \"end\" or \"both\"")
+  assert(from != to, message: "arrowline: starts and ends at the same point")
+  (kind: "arrowline", from: from, to: to, label: label, side: side, arrows: arrows, dashed: dashed, color: color)
+}
 /// Text, or anything else, centered at (x, y).
 #let note(x, y, body, color: auto) = (kind: "note", x: x, y: y, label: body, color: color)
 /// A tick on the x axis, labeled with its number unless told otherwise.
@@ -283,7 +292,8 @@
     // And whatever else is drawn.
     for it in items {
       let at = if it.kind in ("mark", "note", "vline") { (it.x,) } else if it.kind in ("area", "boxes") { (it.a, it.b) }
-        else if it.kind == "hline" { (it.from, it.to).filter(v => v != auto) } else { () }
+        else if it.kind == "hline" { (it.from, it.to).filter(v => v != auto) }
+        else if it.kind == "arrowline" { (it.from.at(0), it.to.at(0)) } else { () }
       (low, high) = (calc.min(low, ..at), calc.max(high, ..at))
     }
     (low, high)
@@ -316,6 +326,7 @@
     for it in items {
       if it.kind == "plot" { ys += defined(shape(it.f)).map(p => p.at(1)) }
       if it.kind in ("mark", "note", "hline") { ys.push(it.y) }
+      if it.kind == "arrowline" { ys += (it.from.at(1), it.to.at(1)) }
       if it.kind == "vline" {
         for end in (it.from, it.to) {
           if type(end) == function { ys += defined(((it.x, value(end, it.x)),)).map(p => p.at(1)) }
@@ -610,6 +621,25 @@
           away += 2pt
         }
         put(px + dx * away, py + dy * away, label)
+      } else if it.kind == "arrowline" {
+        let paint = if it.color == auto { ink } else { it.color }
+        let ((ax, ay), (bx, by)) = (P(it.from), P(it.to))
+        let long = calc.sqrt(calc.pow((bx - ax).pt(), 2) + calc.pow((by - ay).pt(), 2)) * 1pt
+        let (ux, uy) = ((bx - ax) / long, (by - ay) / long)
+        // Smaller on an arrow too short for them.
+        let head = calc.min(1.7 * head, long / if it.arrows == "both" { 2 } else { 1 })
+        let at(along, across) = (ax + ux * along - uy * across, ay + uy * along + ux * across)
+        let tip(end, back) = place(top + left, curve(fill: paint, curve.move(at(end, 0pt)), curve.line(at(back, 0.4 * head)), curve.line(at(back, -0.4 * head)), curve.close()))
+        // The line stops inside the heads, or it would blunt them.
+        let (start, stop) = (0pt, long)
+        if it.arrows != "end" { start = 0.8 * head; tip(0pt, head) }
+        if it.arrows != "start" { stop = long - 0.8 * head; tip(long, long - head) }
+        let stroke = (paint: paint, thickness: 1.1pt, dash: if it.dashed { "dashed" })
+        if stop > start { place(top + left, curve(stroke: stroke, curve.move(at(start, 0pt)), curve.line(at(stop, 0pt)))) }
+        if it.label != none {
+          let (dx, dy) = if it.side != auto { toward(it.side) } else if calc.abs(ux) < 1e-6 { (1, 0) } else if ux > 0 { (uy, -ux) } else { (-uy, ux) }
+          beside(..at(long / 2, 0pt), dx, dy, 0.3em.to-absolute(), colored(it))
+        }
       } else if it.kind == "note" {
         put(X(it.x), Y(it.y), colored(it))
       } else if it.kind == "mark" {

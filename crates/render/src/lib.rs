@@ -471,6 +471,8 @@ mod tests {
             "area(pieces((0, 1), (2, 3)), 0, 2)",
             "hline(1), hline(2, to: 3, label: $L$, dashed: true), hline(-1, from: 3, to: 1, color: blue), hline(3, from: 2)",
             "note(1, 2, $A_1$), note(2, 1, [some words], color: blue)",
+            "arrowline((1, 1), (1, 3), label: $x$), arrowline((3, 2), (1, 2), side: bottom, label: $u$, arrows: \"both\"), arrowline((1, 3), (2, -1), dashed: true, color: blue)",
+            "arrowline((1, 1), (1.001, 1), arrows: \"both\"), arrowline((1, 1), (3, 3), arrows: \"start\")",
             "axes: none, names: ($x$, $y$), numbers: 1, plot(x => x)",
             "mark(1, 2, label: $P$, side: right, open: true), tick(2, label: $c$), ytick(1)",
             "y: (-2, 2), vline(1), vline(2, label: $c$, side: bottom, dashed: true), vline(3, to: -1), vline(3, from: 1), vline(1, from: x => 2 * x, to: 1), vline(1, to: x => x, color: blue)",
@@ -488,6 +490,7 @@ mod tests {
             ("plot(pieces(parabola((1, 0), (3, 4))))", "starts with a point"),
             ("area(pieces((0, 1), (2, 3)), 0, 3)", "undefined at x = 2.0"),
             ("vline(3, to: pieces((0, 1), (2, 3)))", "undefined at x = 3"),
+            ("arrowline((1, 1), (1, 1))", "same point"),
             ("vline(3, from: pieces((0, 1), (2, 3)))", "undefined at x = 3"),
         ] {
             let e = graph(body).unwrap_err();
@@ -544,6 +547,7 @@ mod tests {
             ("plot(x => x), area(x => x, 1, 5)", "(0, 5)"),
             ("plot(x => x), vline(5)", "(0, 5)"),
             ("plot(x => x), note(5, 1, $A$)", "(0, 5)"),
+            ("plot(x => x), arrowline((5, 1), (2, 1))", "(0, 5)"),
             ("plot(x => x), hline(1, to: 5)", "(0, 5)"),
         ] {
             same(body, &format!("x: {x}, {body}"));
