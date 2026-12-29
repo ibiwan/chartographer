@@ -470,6 +470,7 @@ mod tests {
             "plot(pieces(parabola((1, 0), (0, 1), (3, 4)), (3, 1), until(4, x => 3 / x)))",
             "area(pieces((0, 1), (2, 3)), 0, 2)",
             "hline(1), hline(2, to: 3, label: $L$, dashed: true), hline(-1, from: 3, to: 1, color: blue), hline(3, from: 2)",
+            "note(1, 2, $A_1$), note(2, 1, [some words], color: blue)",
             "axes: none, names: ($x$, $y$), numbers: 1, plot(x => x)",
             "mark(1, 2, label: $P$, side: right, open: true), tick(2, label: $c$), ytick(1)",
             "y: (-2, 2), vline(1), vline(2, label: $c$, side: bottom, dashed: true), vline(3, to: -1), vline(1, to: x => x, color: blue)",
@@ -537,6 +538,7 @@ mod tests {
             ("plot(x => x), mark(1, 1)", "(0, 4)"),
             ("plot(x => x), area(x => x, 1, 5)", "(0, 5)"),
             ("plot(x => x), vline(5)", "(0, 5)"),
+            ("plot(x => x), note(5, 1, $A$)", "(0, 5)"),
             ("plot(x => x), hline(1, to: 5)", "(0, 5)"),
         ] {
             same(body, &format!("x: {x}, {body}"));

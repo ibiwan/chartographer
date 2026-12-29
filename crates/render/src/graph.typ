@@ -4,7 +4,7 @@
 //
 // and draws with #graph(..), which takes the things to draw, in this file's
 // order: areas and boxes go under the axes, straight lines (vline, hline) over
-// those, then curves and marks.
+// those, then curves, marks and notes.
 //
 // A curve is a function: x => x * x, or through((0, 1), (2, 3), ..) for a smooth
 // one through some points, or pieces(..) for one made of lines and other parts.
@@ -235,6 +235,8 @@
 #let hline(y, from: auto, to: auto, label: none, dashed: false, color: auto) = {
   (kind: "hline", y: y, from: from, to: to, label: label, dashed: dashed, color: color)
 }
+/// Text, or anything else, centered at (x, y).
+#let note(x, y, body, color: auto) = (kind: "note", x: x, y: y, label: body, color: color)
 /// A tick on the x axis, labeled with its number unless told otherwise.
 #let tick(x, label: auto) = (kind: "tick", axis: "x", at: x, label: label)
 /// A tick on the y axis.
@@ -268,7 +270,7 @@
     if high > 0 and stops.any(r => r.last() == high) { high += room }
     // And whatever else is drawn.
     for it in items {
-      let at = if it.kind in ("mark", "vline") { (it.x,) } else if it.kind in ("area", "boxes") { (it.a, it.b) }
+      let at = if it.kind in ("mark", "note", "vline") { (it.x,) } else if it.kind in ("area", "boxes") { (it.a, it.b) }
         else if it.kind == "hline" { (it.from, it.to).filter(v => v != auto) } else { () }
       (low, high) = (calc.min(low, ..at), calc.max(high, ..at))
     }
@@ -301,7 +303,7 @@
     let ys = (0,)
     for it in items {
       if it.kind == "plot" { ys += defined(shape(it.f)).map(p => p.at(1)) }
-      if it.kind in ("mark", "hline") { ys.push(it.y) }
+      if it.kind in ("mark", "note", "hline") { ys.push(it.y) }
       if it.kind == "vline" {
         if type(it.to) == function { ys += defined(((it.x, value(it.to, it.x)),)).map(p => p.at(1)) }
         else if it.to != auto { ys.push(it.to) }
@@ -592,6 +594,8 @@
           away += 2pt
         }
         put(px + dx * away, py + dy * away, label)
+      } else if it.kind == "note" {
+        put(X(it.x), Y(it.y), colored(it))
       } else if it.kind == "mark" {
         let r = 2.6pt
         put(X(it.x), Y(it.y), circle(radius: r, stroke: 1pt + ink, fill: if it.open { none } else { ink }))
