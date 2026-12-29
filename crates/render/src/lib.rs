@@ -183,7 +183,7 @@ impl Renderer {
         };
         let setup = format!(
             "#set page(width: auto, height: auto, margin: {margin}, fill: none)\n\
-             #set text(fill: rgb(\"{fill}\"), size: {TEXT_SIZE}pt)\n"
+             #set text(fill: rgb(\"{fill}\"), size: {TEXT_SIZE}pt)\n{COLUMNS}"
         );
         let prelude_at = setup.len();
         // Inline style inside a block equation, not a `$…$` one: Typst cuts
@@ -197,8 +197,8 @@ impl Renderer {
         let (open, close) = match style {
             MathStyle::Display => ("\n$ ".to_owned(), "\n$\n".to_owned()),
             MathStyle::Inline => (
-                format!("\n#{{ {GRIDS} std.math.equation(block: true, {mark} + std.math.inline($ "),
-                format!("\n$.body) + {mark}) }}\n"),
+                format!("\n#{{ {GRIDS} std.math.equation(block: true, {mark} + std.math.inline(chartographer-columns($ "),
+                format!("\n$.body)) + {mark}) }}\n"),
             ),
         };
         let offset = prelude_at + prelude.len() + open.len();
@@ -246,6 +246,9 @@ impl Renderer {
         Ok((typst_svg::svg(page, &Default::default()), baseline, warnings))
     }
 }
+
+/// Keeps spaces beside words from shifting columns.
+const COLUMNS: &str = include_str!("columns.typ");
 
 /// Rules that keep what is in a matrix, vector or cases the size it is when the
 /// formula is on its own. Typst shrinks it to the size of a subscript in a
@@ -420,6 +423,33 @@ mod tests {
         // Mistakes at the edges are still mistakes.
         for math in ["^2", "x_"] {
             assert!(r.render_math(file("a"), "", math, MathStyle::Inline).is_err(), "{math}");
+        }
+    }
+
+    #[test]
+    fn spaces_beside_words_do_not_shift_columns() {
+        let r = Renderer::new();
+        for style in [MathStyle::Display, MathStyle::Inline] {
+            let render = |math: &str| r.render_math(file("a"), "", math, style).unwrap().light;
+            // How far right each 7 is: the first glyph drawn, wherever it is again.
+            let sevens = |math: &str| {
+                let svg = render(math);
+                let glyphs: Vec<_> = svg.split("<g transform=\"matrix(1 0 0 -1 ").skip(1).collect();
+                // None for a space, which has nothing to draw.
+                let name = |g: &str| Some(g.split("href=\"#").nth(1)?.split('"').next()?.to_owned());
+                let seven = name(glyphs[0]);
+                assert!(seven.is_some());
+                glyphs.iter().filter(|g| name(g) == seven).map(|g| g.split(' ').next().unwrap().to_owned()).collect::<Vec<_>>()
+            };
+            for and in ["&&", "&", "&&&"] {
+                let found = sevens(&format!("7 {and} \"a\" \\ 7 {and} x \\ 7{and}\"a\""));
+                assert_eq!(found.len(), 3);
+                assert!(found.iter().all(|x| *x == found[0]), "{and}: {found:?}");
+            }
+            // Nothing else changes.
+            assert_eq!(render("7 && x \\ 7 && y"), render("7&&x \\ 7&&y"));
+            assert_eq!(render("\"a\" & = 7 \\ x & = 7"), render("\"a\"&=7 \\ x&=7"));
+            assert_ne!(render("7 && \"a\""), render("7&&\"a\""));
         }
     }
 
