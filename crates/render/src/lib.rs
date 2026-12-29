@@ -469,7 +469,10 @@ mod tests {
             "x: (-1, 8), y: (-3, 3), grid: 1, names: ($x$, $y$), plot(pieces((0, 2), (4, -2), parabola((4, -2), (6, 2)), (8, 2)), label: $f$, at: 0, arrows: \"both\")",
             "plot(pieces(parabola((1, 0), (0, 1), (3, 4)), (3, 1), until(4, x => 3 / x)))",
             "area(pieces((0, 1), (2, 3)), 0, 2)",
+            "hline(1), hline(2, to: 3, label: $L$, dashed: true), hline(-1, from: 3, to: 1, color: blue), hline(3, from: 2)",
+            "axes: none, names: ($x$, $y$), numbers: 1, plot(x => x)",
             "mark(1, 2, label: $P$, side: right, open: true), tick(2, label: $c$), ytick(1)",
+            "y: (-2, 2), vline(1), vline(2, label: $c$, side: bottom, dashed: true), vline(3, to: -1), vline(1, to: x => x, color: blue)",
         ] {
             assert!(graph(body).is_ok(), "{body}: {:?}", graph(body));
         }
@@ -483,9 +486,27 @@ mod tests {
             ("plot(pieces((0, 0), parabola((1, 0), (3, 0))))", "level with the vertex"),
             ("plot(pieces(parabola((1, 0), (3, 4))))", "starts with a point"),
             ("area(pieces((0, 1), (2, 3)), 0, 3)", "undefined at x = 2.0"),
+            ("vline(3, to: pieces((0, 1), (2, 3)))", "undefined at x = 3"),
         ] {
             let e = graph(body).unwrap_err();
             assert!(e[0].message.contains(why), "{body}: {e:?}");
+        }
+        // The arrowheads are the only solid ink here.
+        let heads = |axes: &str| graph(&format!("axes: {axes}, plot(x => x)")).unwrap().light.matches("fill=\"#1b1b1f\"").count();
+        assert_eq!(["\"both\"", "\"x\"", "\"y\"", "none"].map(heads), [2, 1, 1, 0]);
+        // An area has the color of its curve, and others under it have the next free ones.
+        for (areas, colors) in [
+            ("area(f, 0, 1)", ["#3a9a2a", "", ""]),
+            ("area(g, 0, 1)", ["#4a86e0", "", ""]),
+            ("area(f, 0, 1), area(f, 1, 2), area(g, 0, 1)", ["#3a9a2a", "#d9622b", "#4a86e0"]),
+            ("area(f, 0, 1), area(f, 1, 2, color: rgb(\"#3a9a2a\"))", ["#d9622b", "#3a9a2a", ""]),
+            ("area(x => 1, 0, 1)", ["#3a9a2a", "", ""]),
+        ] {
+            let all = format!("#import \"graph.typ\": *\n#let f = x => x\n#let g = x => 2 * x\n#graph({areas}, plot(f), plot(g))");
+            let svg = render(&all, MathStyle::Display).unwrap().light;
+            // The fills that are see-through: #rrggbbaa.
+            let fills: Vec<&str> = svg.split("fill=\"").skip(1).map(|f| f.split('"').next().unwrap()).filter(|f| f.len() == 9).map(|f| &f[..7]).collect();
+            assert_eq!(fills, colors.into_iter().filter(|c| !c.is_empty()).collect::<Vec<_>>(), "{areas}");
         }
         // What is not a function is drawn all the same, with a warning.
         let drawn = |body: &str| {
@@ -515,6 +536,8 @@ mod tests {
             ("plot(through((1, 1), (6, 2)))", "(0, 6)"),
             ("plot(x => x), mark(1, 1)", "(0, 4)"),
             ("plot(x => x), area(x => x, 1, 5)", "(0, 5)"),
+            ("plot(x => x), vline(5)", "(0, 5)"),
+            ("plot(x => x), hline(1, to: 5)", "(0, 5)"),
         ] {
             same(body, &format!("x: {x}, {body}"));
         }

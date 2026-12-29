@@ -3,7 +3,8 @@
 //   #import "graph.typ": *
 //
 // and draws with #graph(..), which takes the things to draw, in this file's
-// order: areas and boxes go under the axes, curves and marks over them.
+// order: areas and boxes go under the axes, straight lines (vline, hline) over
+// those, then curves and marks.
 //
 // A curve is a function: x => x * x, or through((0, 1), (2, 3), ..) for a smooth
 // one through some points, or pieces(..) for one made of lines and other parts.
@@ -209,7 +210,8 @@
   assert(arrows in (none, "start", "end", "both"), message: "plot: arrows is \"start\", \"end\" or \"both\"")
   (kind: "plot", f: f, label: label, at: at, side: side, arrows: arrows, color: color)
 }
-/// The area between f and the x axis (or the curve `to`), from a to b.
+/// The area between f and the x axis (or the curve `to`), from a to b. The first
+/// under a curve has its color, and others under it have the next ones not in use.
 #let area(f, a, b, to: none, color: auto) = (kind: "area", f: f, a: a, b: b, to: to, color: color)
 /// n rectangles from a to b, as high as f at their "left", "right" or "middle".
 #let boxes(f, a, b, n, from: "left") = {
@@ -222,6 +224,17 @@
 #let mark(x, y, label: none, side: top, open: false) = (
   kind: "mark", x: x, y: y, label: label, side: side, open: open,
 )
+/// A vertical line at x, all the way up the graph; or from the x axis to a height,
+/// or to a curve. Its label goes above it, or below with side: bottom.
+#let vline(x, to: auto, label: none, side: top, dashed: false, color: auto) = {
+  assert(side in (top, bottom), message: "vline: side is top or bottom")
+  (kind: "vline", x: x, to: to, label: label, side: side, dashed: dashed, color: color)
+}
+/// A horizontal line at height y, all the way across the graph; or between two xs.
+/// With only `to`, it starts at the y axis. Its label goes at its right end.
+#let hline(y, from: auto, to: auto, label: none, dashed: false, color: auto) = {
+  (kind: "hline", y: y, from: from, to: to, label: label, dashed: dashed, color: color)
+}
 /// A tick on the x axis, labeled with its number unless told otherwise.
 #let tick(x, label: auto) = (kind: "tick", axis: "x", at: x, label: label)
 /// A tick on the y axis.
@@ -234,7 +247,11 @@
 /// ends of the ranges (tick and ytick can add those).
 /// grid: 1 draws faint lines at every 1, and makes the graph's units square
 /// unless it is given a size. names: ($x$, $y$) labels the ends of the axes.
-#let graph(x: auto, y: auto, size: auto, grid: none, numbers: none, names: none, ..items) = context {
+/// axes: "x" or "y" draws only that one, and none neither. Ticks on one that is not
+/// drawn are only their labels.
+#let graph(x: auto, y: auto, size: auto, grid: none, numbers: none, names: none, axes: "both", ..items) = context {
+  assert(axes in ("both", "x", "y", none), message: "graph: axes is \"both\", \"x\", \"y\" or none")
+  let (has-x, has-y) = (axes in ("both", "x"), axes in ("both", "y"))
   let items = items.pos()
   let ink = text.fill
   let red = rgb("#e5142b") // for what is wrong
@@ -251,7 +268,8 @@
     if high > 0 and stops.any(r => r.last() == high) { high += room }
     // And whatever else is drawn.
     for it in items {
-      let at = if it.kind == "mark" { (it.x,) } else if it.kind in ("area", "boxes") { (it.a, it.b) } else { () }
+      let at = if it.kind in ("mark", "vline") { (it.x,) } else if it.kind in ("area", "boxes") { (it.a, it.b) }
+        else if it.kind == "hline" { (it.from, it.to).filter(v => v != auto) } else { () }
       (low, high) = (calc.min(low, ..at), calc.max(high, ..at))
     }
     (low, high)
@@ -283,7 +301,11 @@
     let ys = (0,)
     for it in items {
       if it.kind == "plot" { ys += defined(shape(it.f)).map(p => p.at(1)) }
-      if it.kind == "mark" { ys.push(it.y) }
+      if it.kind in ("mark", "hline") { ys.push(it.y) }
+      if it.kind == "vline" {
+        if type(it.to) == function { ys += defined(((it.x, value(it.to, it.x)),)).map(p => p.at(1)) }
+        else if it.to != auto { ys.push(it.to) }
+      }
     }
     let (low, high) = (calc.min(..ys), calc.max(..ys))
     if low == high { high = low + 1 }
@@ -344,15 +366,37 @@
   }
   let toward(side) = if side == left { (-1, 0) } else if side == right { (1, 0) } else if side == bottom { (0, 1) } else { (0, -1) }
 
-  // Curves without a color take the next one; areas, that of the first curve.
+  // Curves without a color take the next one.
   let next = 0
   let all = ()
   for it in items {
     if it.kind == "plot" {
       if it.color == auto { it.color = colors.at(calc.rem(next, colors.len())) }
       next += 1
-    } else if it.kind == "area" and it.color == auto { it.color = colors.first() }
+    }
     all.push(it)
+  }
+  // An area takes the color of its curve (the first color, if that is not drawn),
+  // unless another under the same curve has it: then the next that nothing has.
+  let drawn = all.filter(it => it.kind == "plot")
+  let curve-of(it) = drawn.position(plot => plot.f == it.f)
+  let used = all.filter(it => it.kind in ("plot", "area") and it.color != auto).map(it => it.color)
+  let shaded = all.filter(it => it.kind == "area" and it.color != auto).map(it => (curve-of(it), it.color))
+  let extra = 0
+  for (i, it) in all.enumerate() {
+    if it.kind != "area" or it.color != auto { continue }
+    let curve = curve-of(it)
+    let color = if curve == none { colors.first() } else { drawn.at(curve).color }
+    if (curve, color) in shaded {
+      color = colors.find(c => c not in used)
+      if color == none {
+        color = colors.at(calc.rem(extra, colors.len()))
+        extra += 1
+      }
+    }
+    all.at(i).color = color
+    used.push(color)
+    shaded.push((curve, color))
   }
   let items = all
   if numbers != none {
@@ -399,11 +443,40 @@
     let axis = 0.8pt + ink
     let (over, head) = (0.6em.to-absolute(), 0.35em.to-absolute())
     let (ox, oy) = (X(ax), Y(ay))
-    place(top + left, line(start: (0pt, oy), end: (w + over, oy), stroke: axis))
-    place(top + left, line(start: (ox, h), end: (ox, -over), stroke: axis))
+    if has-x { place(top + left, line(start: (0pt, oy), end: (w + over, oy), stroke: axis)) }
+    if has-y { place(top + left, line(start: (ox, h), end: (ox, -over), stroke: axis)) }
     let arrow(..points) = place(top + left, curve(fill: ink, curve.move(points.pos().first()), ..points.pos().slice(1).map(p => curve.line(p)), curve.close()))
-    arrow((w + over + head, oy), (w + over - head, oy - 0.6 * head), (w + over - head, oy + 0.6 * head))
-    arrow((ox, -over - head), (ox - 0.6 * head, head - over), (ox + 0.6 * head, head - over))
+    if has-x { arrow((w + over + head, oy), (w + over - head, oy - 0.6 * head), (w + over - head, oy + 0.6 * head)) }
+    if has-y { arrow((ox, -over - head), (ox - 0.6 * head, head - over), (ox + 0.6 * head, head - over)) }
+
+    // Level or upright, and cut to the graph here: a clip would halve one on its edge.
+    let straight(it, from, to) = {
+      let inside(v, low, high) = low <= v and v <= high
+      let cut(p) = (calc.clamp(p.at(0), x0, x1), calc.clamp(p.at(1), y0, y1))
+      if it.kind == "hline" and not inside(it.y, y0, y1) or it.kind == "vline" and not inside(it.x, x0, x1) { return }
+      let stroke = (paint: if it.color == auto { ink } else { it.color }, thickness: 0.8pt, dash: if it.dashed { "dashed" })
+      line-through((cut(from), cut(to)), stroke: stroke)
+    }
+    let colored(it) = if it.color == auto { it.label } else { text(fill: it.color, it.label) }
+    for it in items {
+      if it.kind == "hline" {
+        let from = if it.from != auto { it.from } else if it.to != auto { ax } else { x0 }
+        let to = if it.to != auto { it.to } else { x1 }
+        straight(it, (from, it.y), (to, it.y))
+        if it.label != none {
+          beside(X(calc.clamp(calc.max(from, to), x0, x1)), Y(it.y), 1, 0, 0.3em.to-absolute(), colored(it))
+        }
+      }
+      if it.kind != "vline" { continue }
+      let end = if type(it.to) == function { value(it.to, it.x) } else { it.to }
+      assert(end != none, message: "vline: the function is undefined at x = " + str(it.x))
+      let (low, high) = if end == auto { (y0, y1) } else { (calc.min(ay, end), calc.max(ay, end)) }
+      straight(it, (it.x, low), (it.x, high))
+      if it.label != none {
+        let (y, down) = if it.side == top { (high, -1) } else { (low, 1) }
+        beside(X(it.x), Y(calc.clamp(y, y0, y1)), 0, down, 0.3em.to-absolute(), colored(it))
+      }
+    }
 
     for it in items {
       if it.kind != "plot" { continue }
@@ -478,8 +551,8 @@
 
     if names != none {
       let reach = over + head
-      beside(w + reach, oy, 1, 0, 0.25em.to-absolute(), names.at(0))
-      beside(ox, -reach, 0, -1, 0.25em.to-absolute(), names.at(1))
+      if has-x { beside(w + reach, oy, 1, 0, 0.25em.to-absolute(), names.at(0)) }
+      if has-y { beside(ox, -reach, 0, -1, 0.25em.to-absolute(), names.at(1)) }
     }
 
     let small(body) = text(size: 0.85em, body)
@@ -488,10 +561,10 @@
         let label = if it.label == auto { small[$#it.at$] } else { it.label }
         let t = 0.2em.to-absolute()
         if it.axis == "x" {
-          place(top + left, line(start: (X(it.at), oy - t), end: (X(it.at), oy + t), stroke: axis))
+          if has-x { place(top + left, line(start: (X(it.at), oy - t), end: (X(it.at), oy + t), stroke: axis)) }
           beside(X(it.at), oy, 0, 1, 0.4em.to-absolute(), label)
         } else {
-          place(top + left, line(start: (ox - t, Y(it.at)), end: (ox + t, Y(it.at)), stroke: axis))
+          if has-y { place(top + left, line(start: (ox - t, Y(it.at)), end: (ox + t, Y(it.at)), stroke: axis)) }
           beside(ox, Y(it.at), -1, 0, 0.4em.to-absolute(), label)
         }
       } else if it.kind == "plot" and it.label != none {
