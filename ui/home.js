@@ -1156,6 +1156,7 @@ function showFitted(slot, result) {
     article.className = "document";
     article.innerHTML = result.html; // backend escapes raw HTML in Markdown
     inner.append(article);
+    article.addEventListener("toggle", fit, true); // sidebars open and close
     fit();
   }
 }

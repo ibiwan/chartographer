@@ -388,7 +388,7 @@ button:disabled { opacity: 0.45; cursor: default; }
 .document .embed-row > :is(.embed.formula, .math) { padding: 0; }
 .document .embed-row img { max-width: 100%; height: auto; }
 /* Prose reads from the top, so columns with any start there. */
-.document .embed-row:has(> .embed.document, > .embed.text) { align-items: flex-start; }
+.document .embed-row:has(> .embed.document, > .embed.text, > .embed.sidebar) { align-items: flex-start; }
 /* ![alt](id "boxed"): a border, as close as it can be. */
 .document :is(.embed.formula, .embed.graphic).boxed picture {
   display: inline-block;
@@ -404,6 +404,13 @@ button:disabled { opacity: 0.45; cursor: default; }
 .document :is(.embed.document, .embed.text).boxed > :last-child { margin-bottom: 0; }
 .document .embed.formula.boxed.inline:not(.embed-error) { margin: 0.1em 0; }
 .document .boxed.inline picture { padding: 0.05em 0.4em; }
+/* ![alt](id "sidebar"): its title, and the rest below that when it is open. */
+.document .embed.sidebar { margin: 0.8em 0; padding: 0; }
+.document .sidebar > details > summary { text-align: left; color: var(--accent); cursor: pointer; user-select: none; -webkit-user-select: none; }
+.document .sidebar-body { margin: 0.4em 0 0 0.3em; padding-left: 1em; border-left: 2px solid var(--line); }
+.document .sidebar-body > :first-child { margin-top: 0; }
+.document .sidebar-body > :last-child { margin-bottom: 0; }
+.document .sidebar-error { color: var(--error); }
 .document .option-error { display: block; color: var(--error); font: 12px/1.4 -apple-system, system-ui, sans-serif; }
 .document .inline > .option-error { display: inline; margin-left: 0.5em; }
 /* In a definition list, formulas and drawings line up with the text. */

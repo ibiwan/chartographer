@@ -182,9 +182,11 @@ on("render", (result) => {
     formula.querySelector("img").src = svgUrl(result.light);
     formula.hidden = false;
   } else {
+    noteSidebars();
     markdown.innerHTML = result.html; // backend escapes raw HTML in Markdown
     markdown.hidden = false;
     for (const inset of insets.values()) keepLastGood(inset);
+    restoreSidebars();
     if (picked) drawPicked();
   }
   preview.classList.remove("stale");
@@ -192,6 +194,32 @@ on("render", (result) => {
   // Drawn, but something is wrong with it.
   setProblem("drawn", (result.warnings ?? []).join("\n"));
 });
+
+// Sidebars come closed: ![alt](id "sidebar"). Those opened here stay open as the
+// page is drawn again, even if a reference is broken for a while as it is typed.
+const openSidebars = new Set();
+// Each sidebar in the page, by what it is in: the nth embed of an id, in the nth
+// embed of another.
+function sidebars() {
+  const counts = new Map();
+  const paths = new Map();
+  for (const el of markdown.querySelectorAll(".embed")) { // outer ones first
+    const place = `${paths.get(el.parentElement.closest(".embed")) ?? ""}/${el.dataset.id}`;
+    const n = counts.get(place) ?? 0;
+    counts.set(place, n + 1);
+    paths.set(el, `${place}.${n}`);
+  }
+  return [...paths].filter(([el]) => el.matches(".sidebar")).map(([el, path]) => [path, el.querySelector("details")]);
+}
+function noteSidebars() {
+  for (const [path, details] of sidebars()) {
+    if (details.open) openSidebars.add(path);
+    else openSidebars.delete(path);
+  }
+}
+function restoreSidebars() {
+  for (const [path, details] of sidebars()) details.open = openSidebars.has(path);
+}
 
 // While what is typed in an inset has an error, the page goes on showing its last
 // good rendering, dimmed, and the inset says what went wrong.
@@ -456,7 +484,11 @@ function pickEmbed(el) {
   }
 }
 
-preview.addEventListener("click", (e) => pickEmbed(e.target.closest(".embed")));
+// A sidebar's title only opens and closes it. A right-click there picks it.
+const onSidebarTitle = (e) => e.target.closest("summary") !== null;
+preview.addEventListener("click", (e) => {
+  if (!onSidebarTitle(e)) pickEmbed(e.target.closest(".embed"));
+});
 // Right-click: a menu of the snippets here, from the nearest embed out to the
 // one this document embeds itself. The choice comes back as "open-snippet".
 preview.addEventListener("contextmenu", (e) => {
@@ -470,6 +502,7 @@ preview.addEventListener("contextmenu", (e) => {
 });
 on("open-snippet", openSnippet);
 preview.addEventListener("dblclick", (e) => {
+  if (onSidebarTitle(e)) return;
   const el = e.target.closest(".embed");
   if (el) {
     window.getSelection()?.removeAllRanges();

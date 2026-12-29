@@ -3,9 +3,9 @@
 //!
 //! Each embedded snippet is rendered on its own and its finished HTML placed
 //! as a block, so nothing in it can change the formatting around it. Its title
-//! holds options for how it is shown there: `![alt](id "boxed")`, separated by
-//! commas. A
-//! reference that cannot be shown (no such id, two files with one id, a
+//! holds options for how it is shown there, separated by commas:
+//! `![alt](id "boxed")` has a border, and `![alt](id "sidebar")` shows only its alt
+//! text until that is clicked. A reference that cannot be shown (no such id, two files with one id, a
 //! circular reference, a render error) becomes a visible placeholder saying
 //! why, and the rest of the document still renders.
 
@@ -142,7 +142,7 @@ impl<'a> Composer<'a> {
             return None;
         }
         let embed = self.snippet(id, alt, under).unwrap_or_else(|why| placeholder(id, alt, &why));
-        Some(with_options(embed, options))
+        Some(with_options(embed, if alt.is_empty() { id } else { alt }, options))
     }
 
     /// A formula's picture, and CSS to put its baseline on that of the text
@@ -231,13 +231,28 @@ impl<'a> Composer<'a> {
 }
 
 /// An embed shown as its options say. Those that are not known are listed after it.
-fn with_options(mut embed: Embed, options: &str) -> Embed {
+fn with_options(mut embed: Embed, title: &str, options: &str) -> Embed {
     let mut unknown = vec![];
+    let mut sidebar = false;
     for option in options.split(',').map(str::trim).filter(|o| !o.is_empty()) {
         match option {
             "boxed" => embed.class.push_str(" boxed"),
+            "sidebar" => sidebar = true,
             other => unknown.push(other),
         }
+    }
+    // What cannot be shown says why, as anywhere else.
+    if sidebar && !embed.class.contains("embed-error") {
+        // Nor may a closed one hide what is wrong in it.
+        let broken = ["class=\"embed embed-error", "class=\"math embed-error", "class=\"option-error"];
+        let warning = match broken.iter().any(|class| embed.body.contains(class)) {
+            true => " <span class=\"sidebar-error\" title=\"Something in it has an error\">⚠</span>",
+            false => "",
+        };
+        embed.class.push_str(" sidebar");
+        embed.body = format!("<details><summary>{}{warning}</summary><div class=\"sidebar-body\">{}</div></details>", escape(title), embed.body);
+        // It opens to a block, so it is never in a sentence.
+        embed.inline_body = None;
     }
     if !unknown.is_empty() {
         let note = format!("<span class=\"option-error\">⚠ unknown option: {}</span>", escape(&unknown.join(", ")));
@@ -409,6 +424,22 @@ mod tests {
         let html = render(&files, None, "![](bbbbb2 \"boxd, boxed , <i>\")\n");
         assert!(html.contains("<div class=\"embed document boxed\""), "{html}");
         assert!(html.contains("⚠ unknown option: boxd, &lt;i&gt;</span></div>"), "{html}");
+    }
+
+    #[test]
+    fn sidebars() {
+        let files = [("aaaaa1.typ", "a"), ("bbbbb2.md", "# Why\n\nb"), ("ccccc3.md", "$nope$")];
+        let html = render(&files, None, "# A\n\n![a < b](bbbbb2 \"sidebar\")\n\n![](aaaaa1 \"boxed, sidebar\")\n");
+        assert!(html.contains("<div class=\"embed document sidebar\" data-id=\"bbbbb2\" title=\"a &lt; b\"><details><summary>a &lt; b</summary><div class=\"sidebar-body\"><h2>Why</h2>"), "{html}");
+        assert!(html.contains("<div class=\"embed formula boxed sidebar\" data-id=\"aaaaa1\" title=\"aaaaa1\"><details><summary>aaaaa1</summary><div class=\"sidebar-body\"><picture>"), "{html}");
+        // In a sentence it is still a block.
+        let html = render(&files, None, "see ![x](aaaaa1 \"sidebar\") there\n");
+        assert!(html.contains("<p>see</p>\n<div class=\"embed formula sidebar\""), "{html}");
+        // Errors show while it is closed.
+        let html = render(&files, None, "![x](ccccc3 \"sidebar\")\n\n![y](zzzzz9 \"sidebar\")\n\n![z](bbbbb2 \"sidebar, wide\")\n");
+        assert!(html.contains("<summary>x <span class=\"sidebar-error\""), "{html}");
+        assert!(html.contains("⚠ y (zzzzz9): no file has this id</div>"), "{html}");
+        assert!(html.contains("<summary>z</summary>") && html.contains("</details><span class=\"option-error\">"), "{html}");
     }
 
     #[test]
