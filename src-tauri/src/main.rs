@@ -774,6 +774,15 @@ fn file_menu(app: AppHandle, window: WebviewWindow, name: String) -> Result<(), 
     window.popup_menu(&menu).map_err(e)
 }
 
+/// Show the file list's right-click menu for several files. The home window knows
+/// which: the choice comes back as a "file-menu" event with no name.
+#[tauri::command]
+fn files_menu(app: AppHandle, window: WebviewWindow, count: usize) -> Result<(), String> {
+    let e = |e: tauri::Error| e.to_string();
+    let delete = MenuItem::with_id(&app, "file:delete-all:", format!("Delete {count} Files…"), true, None::<&str>).map_err(e)?;
+    window.popup_menu(&Menu::with_items(&app, &[&delete]).map_err(e)?).map_err(e)
+}
+
 /// What the right-click menu says for a snippet, and whether it can be opened:
 /// its id and tags, or its id and why not.
 fn snippet_label(entries: &[Entry], id: &str) -> (String, bool) {
@@ -1103,6 +1112,7 @@ fn main() {
             retry_commit,
             retag_file,
             file_menu,
+            files_menu,
             snippet_menu,
             reveal_file,
             delete_file,

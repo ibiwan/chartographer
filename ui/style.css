@@ -445,6 +445,9 @@ button:disabled { opacity: 0.45; cursor: default; }
   font: 600 20px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   word-break: break-all;
 }
+.inspector h2.several { margin-bottom: 12px; font-family: inherit; }
+.inspector .delete-all { margin-top: 14px; padding: 4px 12px; border: 1px solid var(--line); border-radius: 5px; background: var(--panel); color: var(--error); cursor: pointer; }
+.inspector .delete-all:hover { background: var(--hover); }
 .inspector h2.unparsed { font-family: inherit; font-style: italic; }
 .inspector .filename { margin-top: 2px; color: var(--muted); word-break: break-all; }
 .inspector .pills { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 12px; }

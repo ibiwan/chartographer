@@ -19,6 +19,7 @@ let files = [];            // listing from the backend (with commit state)
 let tagStats = null;       // tag frequencies across the corpus
 let selected = null;       // name of the highlighted file
 let selectedKey = null;    // which of its rows was picked (a file can have several)
+let marked = new Set();    // names picked together, `selected` last; empty unless several are
 let rows = [];             // the file list's rows as drawn, from tree.js
 let documents = [];        // open files: { label, name, dirty, inset }, an inset being inside another's window
 // Commits made from this window that failed: name -> "created" | "corpus", or
@@ -71,9 +72,10 @@ function updateStatus() {
     // The picked row, and the file's other places in the tree more faintly.
     const isSelected = li.dataset.name === selected;
     const isPicked = isSelected && li.dataset.key === selectedKey;
-    li.classList.toggle("selected", isPicked);
-    li.classList.toggle("also-selected", isSelected && !isPicked);
-    li.setAttribute("aria-selected", String(isPicked));
+    const on = marked.size > 0 ? marked.has(li.dataset.name) : isPicked;
+    li.classList.toggle("selected", on);
+    li.classList.toggle("also-selected", isSelected && !on);
+    li.setAttribute("aria-selected", String(on));
     li.classList.toggle("open", documentFor(li.dataset.name) != null);
     applyMark(li, li.dataset.name);
   }
@@ -213,10 +215,11 @@ function noteListing(listing) {
   // The math prelude may have changed: every formula on screen depends on it.
   const settings = (list) => list.find((f) => f.kind === "settings")?.modified;
   const preludeChanged = files.length > 0 && settings(files) !== settings(listing.files);
-  const before = preludeChanged ? null : JSON.stringify(files.find((f) => f.name === selected));
+  const shown = () => JSON.stringify([files.find((f) => f.name === selected), [...marked]]);
+  const before = preludeChanged ? null : shown();
   noteImports(listing.imports ?? []);
   setFiles(listing.files);
-  const after = JSON.stringify(files.find((f) => f.name === selected));
+  const after = shown();
   // Never redraw under a tag being typed; finishing that edit redraws.
   const typing = inspector.querySelector(".tag-input:not(:disabled)");
   if (before !== after && !typing) renderInspector(selected);
@@ -255,6 +258,7 @@ function followRename(from, to) {
   renames.set(from, to);
   renames.delete(to); // a current name again, if it was ever an old one
   if (selected === from) selected = to;
+  if (marked.delete(from)) marked.add(to);
   const pending = failedCommits.get(from);
   failedCommits.delete(from);
   setProblem(`commit:${from}`, null);
@@ -281,6 +285,7 @@ function showCorpus(corpus) {
   renames.clear();
   clearProblems();
   selected = null;
+  marked.clear();
   files = [];
   loadCollapsed(corpus.root);
   noteListing(corpus);
@@ -389,6 +394,10 @@ function setFiles(entries) {
   // Leave identical rows alone, so a refresh cannot swallow a click.
   if (files.length > 0 && JSON.stringify(entries) === JSON.stringify(files)) return updateStatus();
   files = entries;
+  // Those that are gone are no longer picked.
+  const left = [...marked].filter(entryFor);
+  marked = new Set(left.length > 1 ? left : []);
+  if (left.length > 0 && !left.includes(selected)) selected = left.at(-1);
   tagStats = computeTagStats(files);
   drawFiles();
 }
@@ -577,70 +586,160 @@ const rowFor = (e) => rows.find((r) => r.key === e.target.closest("li")?.dataset
 const onTwist = (e) => e.target.closest(".twist.on") != null;
 
 // Clicking a file inspects it; its triangle (or a group's heading) opens and
-// closes it; clicking empty space deselects.
+// closes it; clicking empty space deselects. Cmd/Ctrl-click adds or takes out one
+// file, Shift-click picks all from the last one clicked.
 fileList.addEventListener("click", (e) => {
   const row = rowFor(e);
-  if (row?.expandable && (onTwist(e) || row.group)) toggleRow(row, row.open);
+  if (row?.entry && !onTwist(e) && (e.metaKey || e.ctrlKey || e.shiftKey)) {
+    if (e.shiftKey) markTo(row);
+    else toggleMark(row);
+  } else if (row?.expandable && (onTwist(e) || row.group)) toggleRow(row, row.open);
   else if (row?.entry) inspect(row.entry.name, row.key);
   else if (!row) inspect(null);
 });
 
+// Several files picked together, to delete at once. The corpus settings cannot be.
+const markable = (row) => row.entry && row.entry.kind !== "settings";
+
+// `at` is the row that was clicked, or null to keep the one before.
+function mark(names, at = null) {
+  marked = new Set(names);
+  if (marked.size < 2) return inspect([...marked][0] ?? null);
+  if (at) [selected, selectedKey] = [at.entry.name, at.key];
+  updateStatus();
+  renderInspector(selected);
+}
+
+function toggleMark(row) {
+  if (!markable(row)) return;
+  const names = new Set(marked.size > 0 ? marked : [selected].filter((n) => n && entryFor(n)?.kind !== "settings"));
+  const { name } = row.entry;
+  if (names.delete(name)) return mark(names, names.has(selected) ? null : rows.find((r) => r.entry && names.has(r.entry.name)));
+  mark(names.add(name), row);
+}
+
+function markTo(row) {
+  const from = rows.findIndex((r) => r.key === selectedKey);
+  const to = rows.indexOf(row);
+  if (from < 0) return inspect(row.entry.name, row.key);
+  mark(rows.slice(Math.min(from, to), Math.max(from, to) + 1).filter(markable).map((r) => r.entry.name));
+}
+
+// Every file under a group heading, even if it is closed.
+function markGroup(group) {
+  const all = treeRows(files, new Set()).filter((r) => r.entry && r.ancestors[0] === group.key);
+  mark(all.map((r) => r.entry.name), all[0]);
+}
+
 // Right-click: select the file and show its menu (Open, Show in Finder,
-// Delete). The choice comes back as a "file-menu" event.
+// Delete), or one for all that are picked if it is one of them. On a group's
+// heading, pick what is in it. The choice comes back as a "file-menu" event.
 fileList.addEventListener("contextmenu", (e) => {
   e.preventDefault();
-  const name = rowName(e);
+  const row = rowFor(e);
+  if (row?.group) markGroup(row);
+  const name = row?.group ? selected : rowName(e);
   if (!name) return;
-  inspect(name, rowFor(e)?.key);
+  if (marked.has(name)) {
+    invoke("files_menu", { count: marked.size }).catch((err) => setMessage(`File menu: ${err}`, true));
+    return;
+  }
+  inspect(name, row?.group ? null : row?.key);
   invoke("file_menu", { name }).catch((err) => setMessage(`File menu: ${err}`, true));
 });
 
 on("file-menu", ({ action, name }) => {
+  if (action === "delete-all") return deleteFiles([...marked]);
   const entry = entryFor(name);
   if (!entry) return setMessage(`${name} is no longer in the corpus`, true);
   if (action === "open") openDocument(entry);
   else if (action === "reveal") invoke("reveal_file", { name }).catch((e) => setMessage(`Showing ${name}: ${e}`, true));
-  else if (action === "delete") deleteFile(entry);
+  else if (action === "delete") deleteFiles([name]);
 });
 
-// Delete a file, after asking. Its contents are committed first, so the
-// corpus repo's history keeps them; an open window saves and closes first.
-async function deleteFile(entry) {
-  const { name } = entry;
-  const doc = documentFor(name);
-  const open = doc ? "\n\nIts window will save and close." : "";
+// Documents that embed any of `names` and are not among them: their references
+// will show an error.
+function callersOutside(names) {
+  const ids = new Set(names.map((n) => entryFor(n)?.parsed?.id).filter(Boolean));
+  return files.filter((f) => !names.includes(f.name) && f.embeds.some((e) => ids.has(e.id)));
+}
+
+// A list for a question: the first few, then how many more.
+function someNames(names) {
+  const SHOWN = 12;
+  const more = names.length - SHOWN;
+  return names.slice(0, more > 1 ? SHOWN : names.length).join("\n") + (more > 1 ? `\n… and ${more} more` : "");
+}
+
+// Delete files, after asking once for all of them. Each one's contents are
+// committed first, so the corpus repo's history keeps them; open windows save and
+// close first. One that fails does not stop the others.
+async function deleteFiles(names) {
+  if (names.length === 0) return;
+  const one = names.length === 1;
+  const its = one ? "Its" : "Their";
+  const docs = names.map(documentFor).filter(Boolean);
+  const callers = callersOutside(names).map((f) => f.name);
   const ok = await confirmAction(
-    `Delete ${name}?\n\nIts current contents stay in the corpus repo's history.${open}`,
-    "Delete file?",
+    [
+      one ? `Delete ${names[0]}?` : `Delete these ${names.length} files?\n\n${someNames(names)}`,
+      `${its} current contents stay in the corpus repo's history.`,
+      docs.length > 0 && (one ? "Its window will save and close." : `${docs.length} of them open here will save and close.`),
+      callers.length > 0 && `Still embedded, where an error will show instead, in:\n${someNames(callers)}`,
+    ].filter(Boolean).join("\n\n"),
+    one ? "Delete file?" : `Delete ${names.length} files?`,
     "Delete",
   );
   if (!ok) return;
-  if (doc && !(await saveDocument(doc))) {
-    const lose = `${name} could not be saved. Delete it anyway, losing the unsaved changes in its window?`;
+  const saved = await Promise.all(docs.map(saveDocument));
+  const unsaved = docs.filter((_, i) => !saved[i]).map((d) => d.name);
+  if (unsaved.length > 0) {
+    const lose = `Could not save:\n${someNames(unsaved)}\n\nDelete anyway, losing the unsaved changes?`;
     if (!(await confirmAction(lose, "Unsaved changes", "Delete Anyway"))) return;
   }
-  try {
-    let result = await invoke("delete_file", { name, force: false });
-    if (!result.deleted) {
-      const lose = `Its current contents could not be committed first:\n${result.keepError}\n\n` +
-        "Delete it anyway? Changes since its last commit could not be recovered.";
-      if (!(await confirmAction(lose, "Not committed", "Delete Anyway"))) return;
-      result = await invoke("delete_file", { name, force: true });
+
+  const deleted = [];
+  const failed = []; // "name: why"
+  // Resolves to why the contents could not be committed first, if they could not.
+  const remove = async (name, force) => {
+    try {
+      const result = await invoke("delete_file", { name, force });
+      if (!result.deleted) return result.keepError;
+      deleted.push(name);
+      failedCommits.delete(name);
+      setProblem(`commit:${name}`, null);
+      if (result.commitError) noteCommit(name, "deleted", result.commitError);
+    } catch (e) {
+      failed.push(`${name}: ${e}`);
     }
-    failedCommits.delete(name);
-    setProblem(`commit:${name}`, null);
-    if (result.commitError) noteCommit(name, "deleted", result.commitError);
-    if (selected === name) inspect(null);
-    setMessage(`Deleted ${name}`);
-    refreshReferencedBy();
-  } catch (e) {
-    setMessage(`Deleting ${name}: ${e}`, true);
+    return null;
+  };
+  const uncommitted = [];
+  for (const [i, name] of names.entries()) {
+    if (!one) setMessage(`Deleting ${i + 1} of ${names.length}…`);
+    const why = await remove(name, false);
+    if (why != null) uncommitted.push({ name, why });
   }
+  if (uncommitted.length > 0) {
+    const lose = `Current contents could not be committed first:\n${someNames(uncommitted.map((u) => `${u.name}: ${u.why}`))}\n\n` +
+      "Delete anyway? Changes since the last commit could not be recovered.";
+    if (await confirmAction(lose, "Not committed", "Delete Anyway")) {
+      for (const { name } of uncommitted) await remove(name, true);
+    } else {
+      failed.push(...uncommitted.map((u) => `${u.name}: kept`));
+    }
+  }
+
+  if (deleted.includes(selected)) inspect(null);
+  const done = deleted.length === 1 ? `Deleted ${deleted[0]}` : `Deleted ${deleted.length} files`;
+  if (failed.length > 0) setMessage(`${deleted.length > 0 ? `${done}. ` : ""}Not deleted: ${failed.join("; ")}`, true);
+  else setMessage(done);
+  refreshReferencedBy();
   await refreshFiles();
 }
 
 fileList.addEventListener("dblclick", (e) => {
-  if (onTwist(e)) return;
+  if (onTwist(e) || e.metaKey || e.ctrlKey || e.shiftKey) return;
   const entry = entryFor(rowName(e));
   if (entry) openDocument(entry);
 });
@@ -650,6 +749,7 @@ fileList.addEventListener("dblclick", (e) => {
 // the file.
 fileList.addEventListener("keydown", (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === "Escape" && marked.size > 0) return inspect(selected, selectedKey);
   const stops = rows.filter((r) => r.entry);
   if (stops.length === 0) return;
   const i = stops.findIndex((r) => r.key === selectedKey && r.entry.name === selected);
@@ -671,7 +771,7 @@ fileList.addEventListener("keydown", (e) => {
     e.preventDefault();
     if (row.expandable && row.open) toggleRow(row, true);
     else go(stops.find((r) => r.key === row.ancestors.at(-1)));
-  } else if (e.key === "Enter" && selected) {
+  } else if (e.key === "Enter" && selected && marked.size === 0) {
     e.preventDefault();
     const entry = entryFor(selected);
     if (entry) openDocument(entry);
@@ -694,6 +794,7 @@ async function createFile(kind) {
 
 // `key` says which of the file's rows was picked, when one was.
 function inspect(name, key = null) {
+  marked.clear();
   selected = name;
   if (key) selectedKey = key;
   revealSelected();
@@ -702,11 +803,33 @@ function inspect(name, key = null) {
   renderInspector(name);
 }
 
+// The inspector for several files: what they are, and deleting them.
+function markedView() {
+  const view = document.createElement("div");
+  const h2 = document.createElement("h2");
+  h2.className = "several";
+  h2.textContent = `${marked.size} files`;
+  const list = document.createElement("ul");
+  list.className = "file-list callers";
+  for (const name of marked) list.append(fileRow(entryFor(name)));
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "delete-all";
+  remove.textContent = `Delete ${marked.size} Files…`;
+  remove.addEventListener("click", () => deleteFiles([...marked]));
+  view.append(h2, list, remove);
+  return view;
+}
+
 async function renderInspector(name) {
   const my = ++inspectSeq;
   const entry = name && entryFor(name);
   const view = document.createElement("div");
 
+  if (marked.size > 0) {
+    inspector.replaceChildren(markedView());
+    return;
+  }
   if (!entry) {
     const empty = document.createElement("p");
     empty.className = "empty";
