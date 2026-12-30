@@ -1,0 +1,28 @@
+/* A page on paper: what differs from the same page on screen (style.css). The
+   margins and the size of the paper are set where it is printed. */
+html, body { height: auto; background: #fff; }
+.document { max-width: none; font-size: 14px; }
+
+/* As wide as what is printed, to measure it: CSS pixels are 0.8pt there. */
+@media screen { #page { width: 630px; } }
+
+/* A heading comes first in its section, but not on the page (see style.css). */
+.document section:not(:first-child) > h1 { margin-top: 0.7em; }
+.document section:not(:first-child) > h2 { margin-top: 0.8em; }
+.document section:not(:first-child) > h3 { margin-top: 1em; }
+.document section:not(:first-child) > h4 { margin-top: 1.2em; }
+.document section:not(:first-child) > h5 { margin-top: 1.3em; }
+.document section:not(:first-child) > h6 { margin-top: 1.5em; }
+
+/* Kept whole, if a page has room for it. */
+section, li, tr, pre, .embed, .math, .embed-row { break-inside: avoid; }
+/* A page or a sidebar embedded here may be long: what is in it is kept whole. */
+.embed.document, .embed.text, .sidebar { break-inside: auto; }
+h1, h2, h3, h4, h5, h6, summary { break-inside: avoid; } /* see keepTitlesWithNext */
+p { orphans: 3; widows: 3; }
+.document img { max-width: 100%; max-height: 8.5in; height: auto; }
+.document pre { white-space: pre-wrap; }
+
+/* Sidebars are open, since nobody can click on paper. */
+.document .sidebar > details > summary { list-style: none; color: inherit; font-weight: bold; }
+.document .sidebar > details > summary::-webkit-details-marker { display: none; }

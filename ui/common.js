@@ -100,6 +100,19 @@ function confirmAction(text, title, okLabel) {
   return window.__TAURI__.dialog.ask(text, { title, kind: "warning", okLabel, cancelLabel: "Cancel" });
 }
 
+// Export a page as a PDF, as it is on disk; the backend asks where to.
+async function exportPdf(name) {
+  try {
+    const done = await invoke("export_pdf", { name });
+    if (!done) return; // cancelled
+    const wrong = [done.errors > 0 && `it shows ${done.errors} error${done.errors === 1 ? "" : "s"}`, ...done.warnings].filter(Boolean);
+    if (wrong.length > 0) setMessage(`Exported to ${done.path}, but ${wrong.join("; ")}`, true);
+    else setMessage(`Exported to ${done.path}`);
+  } catch (e) {
+    setMessage(`Not exported: ${e}`, true);
+  }
+}
+
 // A link in a page, [text](id), opens that snippet in its own window; one to the
 // web opens in the browser. Never in this window: that would lose its page.
 document.addEventListener("click", (e) => {

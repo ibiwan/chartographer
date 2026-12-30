@@ -632,7 +632,7 @@ function markGroup(group) {
 }
 
 // Right-click: select the file and show its menu (Open, Show in Finder,
-// Delete), or one for all that are picked if it is one of them. On a group's
+// Export PDF, Delete), or one for all that are picked if it is one of them. On a group's
 // heading, pick what is in it. The choice comes back as a "file-menu" event.
 fileList.addEventListener("contextmenu", (e) => {
   e.preventDefault();
@@ -654,8 +654,23 @@ on("file-menu", ({ action, name }) => {
   if (!entry) return setMessage(`${name} is no longer in the corpus`, true);
   if (action === "open") openDocument(entry);
   else if (action === "reveal") invoke("reveal_file", { name }).catch((e) => setMessage(`Showing ${name}: ${e}`, true));
+  else if (action === "export") exportFile(entry);
   else if (action === "delete") deleteFiles([name]);
 });
+
+// Export PDF in the menu bar, with this window in front.
+on("export", () => {
+  const entry = entryFor(selected);
+  if (!entry) return setMessage("Select a page to export first", true);
+  exportFile(entry);
+});
+
+async function exportFile(entry) {
+  if (entry.kind !== "document") return setMessage("Only Markdown pages can be exported", true);
+  const doc = documentFor(entry.name);
+  if (doc && !(await saveDocument(doc))) return setMessage(`Not exported: ${entry.name} has changes that could not be saved`, true);
+  await exportPdf(entry.name);
+}
 
 // Documents that embed any of `names` and are not among them: their references
 // will show an error.

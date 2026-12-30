@@ -798,6 +798,11 @@ on("save-now", async (token) => {
   const ok = await save();
   await emitTo(HOME, "save-done", { token, ok });
 });
+on("export", async () => {
+  if (page.entry?.kind !== "document") return setMessage("Only Markdown pages can be exported", true);
+  if (!(await save())) return setMessage("Not exported: some changes here could not be saved", true);
+  await exportPdf(page.entry.name);
+});
 on("prelude-changed", requestRender);
 // Another file was saved, created or deleted: embeds may show it.
 on("snippets-changed", () => {

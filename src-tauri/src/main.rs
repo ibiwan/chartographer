@@ -2,6 +2,7 @@
 
 mod compose;
 mod documents;
+mod export;
 mod placement;
 mod render_queue;
 
@@ -599,7 +600,7 @@ fn stay_here<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("stay-here")
         .on_navigation(|_, url| {
             let ours = url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost");
-            ours && ["", "/", "/index.html", "/document.html"].contains(&url.path())
+            ours && ["", "/", "/index.html", "/document.html", "/print.html"].contains(&url.path())
         })
         .build()
 }
@@ -757,7 +758,8 @@ const REVEAL: &str = if cfg!(target_os = "macos") {
 /// Show the file list's right-click menu for one file. A choice comes back to
 /// the home window as a "file-menu" event.
 #[tauri::command]
-fn file_menu(app: AppHandle, window: WebviewWindow, name: String) -> Result<(), String> {
+fn file_menu(app: AppHandle, window: WebviewWindow, name: String, current: State<'_, Current>) -> Result<(), String> {
+    let is_page = current.get()?.entry(&name).kind == Kind::Document;
     let id = |action: &str| format!("file:{action}:{name}");
     let e = |e: tauri::Error| e.to_string();
     let menu = Menu::with_items(
@@ -765,6 +767,7 @@ fn file_menu(app: AppHandle, window: WebviewWindow, name: String) -> Result<(), 
         &[
             &MenuItem::with_id(&app, id("open"), "Open", true, None::<&str>).map_err(e)?,
             &MenuItem::with_id(&app, id("reveal"), REVEAL, true, None::<&str>).map_err(e)?,
+            &MenuItem::with_id(&app, id("export"), "Export PDF…", is_page, None::<&str>).map_err(e)?,
             &PredefinedMenuItem::separator(&app).map_err(e)?,
             // Without its marker the folder is no longer a corpus.
             &MenuItem::with_id(&app, id("delete"), "Delete…", name != MARKER, None::<&str>).map_err(e)?,
@@ -995,13 +998,17 @@ fn request_render(
     queue.submit(window.label(), Job { seq, kind, text, unsaved, prelude: prelude(&current), corpus, id, owner });
 }
 
-/// The standard menu, with Quit going through the home window's close so that
+/// The standard menu, with Export PDF in File, and with Quit going through the home window's close so that
 /// documents are saved and the user is asked. (The stock item ends the process
 /// without closing any window.)
 fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let menu = Menu::default(app)?;
     for item in menu.items()? {
         let Some(submenu) = item.as_submenu() else { continue };
+        if submenu.text()?.replace('&', "") == "File" {
+            let export = MenuItem::with_id(app, "export", "Export PDF…", true, Some("CmdOrCtrl+P"))?;
+            submenu.insert_items(&[&export, &PredefinedMenuItem::separator(app)?], 0)?;
+        }
         for (i, item) in submenu.items()?.iter().enumerate() {
             let MenuItemKind::Predefined(p) = item else { continue };
             let text = p.text()?.replace('&', "");
@@ -1034,6 +1041,7 @@ fn main() {
         .manage(StartupError(startup_error))
         .manage(Documents::default())
         .manage(Rearranging::default())
+        .manage(export::Exports::default())
         // Here, not in `setup`: the first listing needs it.
         .manage(Arc::new(Renderer::new()))
         .menu(menu)
@@ -1051,6 +1059,14 @@ fn main() {
             // "snippet:<window>:<id>", from a document window's menu.
             if let Some((window, id)) = event.id().as_ref().strip_prefix("snippet:").and_then(|r| r.split_once(':')) {
                 send(app, window, "open-snippet", id);
+                return;
+            }
+            // The window in front knows which page is meant.
+            if event.id() == "export" {
+                let windows = app.webview_windows();
+                if let Some(label) = windows.iter().find(|(_, w)| w.is_focused().unwrap_or(false)).map(|(label, _)| label) {
+                    send(app, label, "export", ());
+                }
                 return;
             }
             if event.id() != "quit" {
@@ -1120,6 +1136,9 @@ fn main() {
             referenced_by,
             render_preview,
             request_render,
+            export::export_pdf,
+            export::page_to_export,
+            export::page_laid_out,
         ])
         .run(tauri::generate_context!())
         .expect("error while running chartographer");

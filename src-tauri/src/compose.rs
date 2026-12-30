@@ -79,6 +79,12 @@ impl<'a> Composer<'a> {
         html
     }
 
+    /// Render the top document by itself: its headings have the levels they are
+    /// written with.
+    pub fn render_alone(&mut self, text: &str) -> String {
+        self.document(text, 0)
+    }
+
     /// The level of the heading that a document is under where it is embedded, all
     /// the way up: the highest, if it is in several places, and 0 if in none.
     fn level_of(&self, id: &str) -> usize {
@@ -424,6 +430,20 @@ mod tests {
         let html = render(&files, None, "![](bbbbb2 \"boxd, boxed , <i>\")\n");
         assert!(html.contains("<div class=\"embed document boxed\""), "{html}");
         assert!(html.contains("⚠ unknown option: boxd, &lt;i&gt;</span></div>"), "{html}");
+    }
+
+    #[test]
+    fn exported_documents_keep_their_own_levels() {
+        let dir = tempfile::tempdir().unwrap();
+        let corpus = Corpus::init(dir.path()).unwrap();
+        for (name, text) in [("aaaaa1.md", "# A\n\n![](bbbbb2)"), ("bbbbb2.md", "# B\n\n![](ccccc3)"), ("ccccc3.md", "# C")] {
+            fs::write(dir.path().join(name), text).unwrap();
+        }
+        let (renderer, prelude) = (Renderer::new(), Ok(String::new()));
+        let owner = Owner::Window("export-0".into());
+        let mut composer = Composer::new(&renderer, &corpus, &prelude, Some("bbbbb2".into()), owner, HashMap::new()).unwrap();
+        let html = composer.render_alone("# B\n\n![](ccccc3)");
+        assert!(html.contains("<h1>B</h1>") && html.contains("<h2>C</h2>"), "{html}");
     }
 
     #[test]
