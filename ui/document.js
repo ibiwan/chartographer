@@ -62,7 +62,8 @@ const active = () => files().find((f) => f.editor.view.hasFocus) ?? page;
 let idleTimer = null;
 let working = Promise.resolve(); // saves and reloads, one at a time
 let renderSeq = 0;        // last render requested
-let shownSeq = 0;         // last render shown
+let shownSeq = 0;         // last render received
+let drawnSeq = 0;         // last render drawn, once its pictures had loaded
 
 const isDirty = (file) => file.entry != null && file.editor.text !== file.savedText;
 
@@ -168,9 +169,17 @@ function requestRender() {
     .catch((e) => setMessage(`Requesting a render: ${e}`, true, "render"));
 }
 
-on("render", (result) => {
+on("render", async (result) => {
   if (result.seq <= shownSeq) return;
   shownSeq = result.seq;
+  const fresh = document.createElement("div");
+  if (result.kind === "document") {
+    fresh.innerHTML = result.html; // backend escapes raw HTML in Markdown
+    for (const inset of insets.values()) keepLastGood(inset, fresh);
+    await picturesIn(fresh);
+    if (result.seq < drawnSeq) return; // a later one was ready first
+  }
+  drawnSeq = result.seq;
   if (result.kind === "err") {
     // Keep the last good rendering, dimmed, and say what went wrong.
     preview.classList.add("stale");
@@ -183,10 +192,11 @@ on("render", (result) => {
     formula.hidden = false;
   } else {
     noteSidebars();
-    markdown.innerHTML = result.html; // backend escapes raw HTML in Markdown
-    markdown.hidden = false;
-    for (const inset of insets.values()) keepLastGood(inset);
-    restoreSidebars();
+    keepScroll(() => {
+      markdown.replaceChildren(...fresh.childNodes);
+      markdown.hidden = false;
+      restoreSidebars();
+    });
     if (picked) drawPicked();
   }
   preview.classList.remove("stale");
@@ -194,6 +204,27 @@ on("render", (result) => {
   // Drawn, but something is wrong with it.
   setProblem("drawn", (result.warnings ?? []).join("\n"));
 });
+
+// A picture has no size until it has loaded. Drawn before that, the page would be
+// shorter for a moment, and scroll up. One that takes long is not waited for.
+function picturesIn(el) {
+  const loading = [...el.querySelectorAll("img")].filter((img) => !img.complete);
+  const loaded = loading.map((img) => new Promise((done) => (img.onload = img.onerror = done)));
+  return Promise.race([Promise.all(loaded), new Promise((done) => setTimeout(done, 500))]);
+}
+
+// Redraw the page without scrolling it. If it gets too short for that, as when an
+// equation being typed has an error, it scrolls back once it is long enough,
+// unless it was scrolled since.
+let cutShort = null; // { top, to }: where it was, and where it had to scroll to
+function keepScroll(redraw) {
+  const now = preview.scrollTop;
+  const top = cutShort?.to === now ? cutShort.top : now;
+  redraw();
+  preview.scrollTop = top;
+  const to = preview.scrollTop;
+  cutShort = to < top ? { top, to } : null;
+}
 
 // Sidebars come closed: ![alt](id "sidebar"). Those opened here stay open as the
 // page is drawn again, even if a reference is broken for a while as it is typed.
@@ -223,9 +254,9 @@ function restoreSidebars() {
 
 // While what is typed in an inset has an error, the page goes on showing its last
 // good rendering, dimmed, and the inset says what went wrong.
-function keepLastGood(inset) {
+function keepLastGood(inset, root) {
   let problem = "";
-  [...markdown.querySelectorAll(`.embed[data-id="${inset.id}"]`)].forEach((el, i) => {
+  [...root.querySelectorAll(`.embed[data-id="${inset.id}"]`)].forEach((el, i) => {
     if (!el.classList.contains("embed-error")) {
       inset.good[i] = el.outerHTML;
       return;
